@@ -309,29 +309,39 @@ where
     let mut t_comp = 0.0_f64;
     let mut step = 0usize;
 
-    while t_sum + t_comp < t_final - tol {
-        let current_time = t_sum + t_comp;
-        let dt_actual = if current_time + step_dt >= t_final - tol {
-            (t_final - t_sum) - t_comp
-        } else {
-            step_dt
-        };
+    let mut batch = Vec::with_capacity(DIVERGENCE_CHECK_INTERVAL);
 
-        backend.lsrk45_step(&mut u, &mut du, &mut rhs, current_time, dt_actual)?;
-        if let Some(bounds) = bounds {
-            backend.limit(&mut u, bounds)?;
+    while t_sum + t_comp < t_final - tol {
+        // Collect steps up to the next one that needs the solution, then take them in one call.
+        let mut frame_due = false;
+        batch.clear();
+        loop {
+            let current_time = t_sum + t_comp;
+            let dt_actual = if current_time + step_dt >= t_final - tol {
+                (t_final - t_sum) - t_comp
+            } else {
+                step_dt
+            };
+            batch.push((current_time, dt_actual));
+            neumaier_add(&mut t_sum, &mut t_comp, dt_actual);
+            step += 1;
+
+            let time = t_sum + t_comp;
+            let finished = time >= t_final - tol;
+            if next_frame < config.save_frames && !finished {
+                frame_due = time >= next_frame as f64 * frame_interval - tol;
+            }
+            if finished || frame_due || step.is_multiple_of(DIVERGENCE_CHECK_INTERVAL) {
+                break;
+            }
         }
-        neumaier_add(&mut t_sum, &mut t_comp, dt_actual);
-        step += 1;
+        backend.lsrk45_steps(&mut u, &mut du, &mut rhs, &batch, bounds)?;
 
         let time = t_sum + t_comp;
         if step.is_multiple_of(DIVERGENCE_CHECK_INTERVAL) && !backend.is_finite(&u)? {
             return Err(SimulationError::Diverged { step, time });
         }
-        if next_frame < config.save_frames
-            && time < t_final - tol
-            && time >= next_frame as f64 * frame_interval - tol
-        {
+        if frame_due {
             let phi = backend.download(&u)?;
             let observer_start = Instant::now();
             observer(Snapshot { step, time, phi });

@@ -150,7 +150,7 @@ fn test_rhs_matches_reference_for_every_kernel_specialization() {
 
 #[test]
 fn test_fused_step_matches_separate_rhs_and_update() {
-    // K = 3 stays below the serial threshold, K = 12 uses the thread pool.
+    // K = 3 runs on the calling thread, K = 12 on the thread pool.
     for k in [3, 12] {
         let mesh = Arc::new(CubedSphereMesh::<f64>::from_config(MeshConfig {
             radius: 1.0,
@@ -182,5 +182,45 @@ fn test_fused_step_matches_separate_rhs_and_update() {
         }
         let err = max_abs(u.iter().zip(&u_ref).map(|(a, b)| a - b));
         assert!(err < 1e-13, "K={k}: fused step differs by {err:.3e}");
+    }
+}
+
+#[test]
+fn test_batched_steps_match_single_steps_bit_for_bit() {
+    let mesh = Arc::new(CubedSphereMesh::<f64>::from_config(MeshConfig {
+        radius: 1.0,
+        num_elem_per_face: 6,
+        poly_order: 4,
+        projection: ProjectionKind::Equiangular,
+    }));
+    let backend = CpuBackend::new(Arc::clone(&mesh), Arc::new(NairLauritzenFlow::default()));
+    let initial = rough_field(mesh.total_nodes);
+    for (n_steps, bounds) in [(1, None), (40, None), (41, Some((-0.3, 0.4)))] {
+        let mut t = 0.2;
+        let steps: Vec<(f64, f64)> = (0..n_steps)
+            .map(|s| {
+                let dt = 1e-3 * (1.0 + 0.01 * s as f64);
+                t += dt;
+                (t - dt, dt)
+            })
+            .collect();
+        let zeros = vec![0.0; mesh.total_nodes];
+
+        let (mut u, mut du, mut rhs) = (initial.clone(), zeros.clone(), zeros.clone());
+        backend
+            .lsrk45_steps(&mut u, &mut du, &mut rhs, &steps, bounds)
+            .unwrap();
+
+        let (mut u_ref, mut du, mut rhs) = (initial.clone(), zeros.clone(), zeros);
+        for &(t, dt) in &steps {
+            backend
+                .lsrk45_step(&mut u_ref, &mut du, &mut rhs, t, dt)
+                .unwrap();
+            if let Some(bounds) = bounds {
+                backend.limit(&mut u_ref, bounds).unwrap();
+            }
+        }
+        assert_ne!(u, initial);
+        assert_eq!(u, u_ref, "{n_steps} steps, bounds {bounds:?}");
     }
 }

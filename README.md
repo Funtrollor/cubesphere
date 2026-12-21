@@ -318,13 +318,16 @@ Throughput in million node updates per second (MDOF-stages/s); one LSRK45 step h
 
 | mesh | DOFs | solid body, f64 | solid body, f32 | deformational, f64 | f64, one thread |
 | --- | --- | --- | --- | --- | --- |
-| K = 8, p = 4 | 9,600 | 452 | 479 | 425 | 175 |
-| K = 16, p = 4 | 38,400 | 805 | 854 | 666 | 187 |
-| K = 16, p = 8 | 124,416 | 1384 | 1675 | 1178 | 287 |
-| K = 32, p = 7 | 393,216 | 1864 | 2324 | 1396 | 288 |
+| K = 4, p = 4 | 2,400 | 544 | 521 | 405 | 194 |
+| K = 8, p = 4 | 9,600 | 814 | 932 | 717 | 195 |
+| K = 16, p = 4 | 38,400 | 1139 | 1222 | 887 | 193 |
+| K = 16, p = 8 | 124,416 | 1556 | 2192 | 1239 | 313 |
+| K = 32, p = 7 | 393,216 | 1747 | 2440 | 1337 | 313 |
 
-Values are medians of five runs; single runs vary by about 10%. Meshes too small to give every thread a task (about 5,000 nodes at
-`p = 4` with 24 threads) run on one thread, because waking the pool would cost more than it saves.
+Measured on Windows 11; values are medians of five runs, and single runs vary by about 10%. WSL2 on the
+same machine reaches similar numbers. The threads stay awake for a batch of up to 100 time steps, so
+custom drivers should prefer `lsrk45_steps` over repeated `lsrk45_step` calls, especially in virtual
+machines, where waking threads is expensive.
 
 ---
 
@@ -364,8 +367,8 @@ degree of freedom, and the whole LSRK45 loop stays in device memory.
 
 On an RTX 5070 Ti (sm_120, CUDA 12.9, `cargo-oxide 0.4.0`), the `gpu_parity` checker matches the CPU
 backend to about 1e-14 in f64 for the upwind, central and blended fluxes and for the limiter (1e-13 after
-7,000 limited steps at `K = 32`), and to about 3e-6 in f32. At `K = 32, p = 4` it ran about 2.5 times (f64) and
-6 times (f32) as fast as the CPU backend on a Ryzen 9 9900X.
+7,000 limited steps at `K = 32`), and to about 3e-6 in f32. At `K = 32, p = 4` it ran about 2 times (f64) and
+5 times (f32) as fast as the CPU backend on a Ryzen 9 9900X.
 
 It is a **separate workspace** that needs an NVIDIA GPU, the CUDA toolkit, `libclang` and a pinned
 toolchain, and it depends on git-only crates, so it is not published to crates.io. Setup guides:

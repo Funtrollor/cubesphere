@@ -112,4 +112,25 @@ pub trait ComputeBackend<T: FloatScalar> {
         }
         Ok(())
     }
+
+    /// Takes one [`Self::lsrk45_step`] per `(t, dt)` in `steps`, each followed by [`Self::limit`]
+    /// if `bounds` is set. Backends may override it to avoid synchronizing after every step.
+    /// # Errors
+    /// Propagates the first step or limiter error.
+    fn lsrk45_steps(
+        &self,
+        u: &mut Self::Buffer,
+        du: &mut Self::Buffer,
+        rhs: &mut Self::Buffer,
+        steps: &[(f64, f64)],
+        bounds: Option<(f64, f64)>,
+    ) -> Result<(), Self::Error> {
+        for &(t, dt) in steps {
+            self.lsrk45_step(u, du, rhs, t, dt)?;
+            if let Some(bounds) = bounds {
+                self.limit(u, bounds)?;
+            }
+        }
+        Ok(())
+    }
 }

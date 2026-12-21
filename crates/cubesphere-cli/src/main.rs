@@ -23,7 +23,7 @@ use cubesphere_io::{
 };
 use cubesphere_solver::{
     run_lsrk45_observed, run_lsrk45_with_dt, ComputeBackend, Limiter, NumericalFlux,
-    SimulationConfig,
+    SimulationConfig, DIVERGENCE_CHECK_INTERVAL,
 };
 use serde::Serialize;
 
@@ -407,9 +407,11 @@ fn bench_typed<T: FloatScalar>(opts: &CliOptions, label: &str) -> CliResult {
     // Warmup
     backend.lsrk45_step(&mut u, &mut du, &mut rhs, 0.0, dt)?;
 
+    // Same batch size as a simulation without output frames.
+    let steps: Vec<_> = (0..opts.bench_steps).map(|s| (s as f64 * dt, dt)).collect();
     let start = Instant::now();
-    for step in 0..opts.bench_steps {
-        backend.lsrk45_step(&mut u, &mut du, &mut rhs, (step as f64) * dt, dt)?;
+    for batch in steps.chunks(DIVERGENCE_CHECK_INTERVAL) {
+        backend.lsrk45_steps(&mut u, &mut du, &mut rhs, batch, None)?;
     }
     let elapsed = start.elapsed().as_secs_f64();
 

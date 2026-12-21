@@ -1,6 +1,9 @@
 //! Rayon-parallel CPU implementation of [`cubesphere_solver::ComputeBackend`].
 
 use std::convert::Infallible;
+use std::marker::PhantomData;
+use std::ops::Range;
+use std::slice;
 use std::sync::Arc;
 
 use rayon::prelude::*;
@@ -12,25 +15,23 @@ use cubesphere_solver::{limit_element, ComputeBackend, NumericalFlux, RK45_A, RK
 use crate::kernel::{
     add_scaled, element_rhs, stage_update, ElementInput, Operators, Simd, Work, MAX_NODES_1D,
 };
+use crate::team::{max_threads, run_sweeps};
 
-// Scheduling, in units of `nodes * (p + 1)`, which is proportional to the cost of an RHS.
-//
-// Threads without a task go to sleep, and waking them for the next stage costs more than the stage
-// itself on small meshes. Parallel sweeps therefore always have at least one task per thread, and
-// meshes too small for that run serially. The elements are split into equal blocks up front, since
-// recursive halving can only produce powers of two. Tuned on a 12-core / 24-thread Ryzen 9 9900X.
+// Scheduling, in units of `nodes * (p + 1)`, which is proportional to the cost of an RHS; 1,000 units
+// take about a microsecond. Tuned on a 12-core / 24-thread Ryzen 9 9900X under Windows and WSL2.
 
-/// Meshes below this work per thread, or below [`MIN_PARALLEL_WORK`], run on the calling thread.
-const MIN_WORK_PER_THREAD: usize = 1_000;
+/// Work per sweep that makes one more thread worthwhile.
+const WORK_PER_THREAD: usize = 1_000;
 
-/// See [`MIN_WORK_PER_THREAD`].
-const MIN_PARALLEL_WORK: usize = 10_000;
+/// Batches of sweeps with less total work than this run on the calling thread, because gathering the
+/// other threads would take longer.
+const MIN_PARALLEL_WORK: usize = 100_000;
 
-/// Preferred work per task, as long as every thread gets one.
-const WORK_PER_TASK: usize = 2_000;
+/// Preferred work per block, as long as every thread gets one.
+const WORK_PER_BLOCK: usize = 2_000;
 
-/// Upper limit on the tasks per thread; more than one balances the load on large meshes.
-const MAX_TASKS_PER_THREAD: usize = 16;
+/// Upper limit on the blocks per thread; more than one balances the load on large meshes.
+const MAX_BLOCKS_PER_THREAD: usize = 8;
 
 /// Task granularity of the simple nodewise loops.
 const MIN_NODES_PER_TASK: usize = 1024;
@@ -75,7 +76,9 @@ impl<T: FloatScalar> Scratch<T> {
 /// - The element kernel is specialized on the polynomial order and, on x86-64, uses AVX2 + FMA when
 ///   the CPU has them (detected at run time). Results may therefore differ between machines at
 ///   round-off level.
-/// - [`ComputeBackend::lsrk45_step`] fuses the RHS and both register updates into one parallel sweep.
+/// - Each Runge-Kutta stage is one sweep that fuses the RHS, both register updates and the limiter.
+/// - The threads stay active for a whole [`ComputeBackend::lsrk45_steps`] batch instead of being
+///   woken for every stage, so prefer it over repeated [`ComputeBackend::lsrk45_step`] calls.
 /// - Steady winds are projected once. Time-dependent winds with a
 ///   [`cubesphere_equations::SeparableWind`] decomposition only recombine precomputed modes; other
 ///   winds are evaluated in `f64` at every node and stage.
@@ -227,50 +230,118 @@ impl<T: FloatScalar> CpuBackend<T> {
         element_rhs(self.simd, &self.op, &input, work, rhs);
     }
 
-    /// One LSRK stage: `du = a du + dt rhs(u, t)`, `next = u + b du`.
-    fn fused_stage(&self, u: &[T], du: &mut [T], next: &mut [T], t: f64, coef: (T, T, T)) {
-        let nn = self.mesh.n_nodes_elem;
-        let modes = self.mode_coefficients(t);
-        let update = |scratch: &mut Scratch<T>, elem: usize, du: &mut [T], next: &mut [T]| {
-            self.element(u, elem, t, &modes, scratch);
-            let phi = &u[elem * nn..(elem + 1) * nn];
-            stage_update(self.simd, coef, &scratch.rhs, phi, du, next);
-        };
+    /// Runs LSRK45 for all `steps`, given as `(t, dt)`, and limits to `bounds` after each one.
+    ///
+    /// Every stage is one sweep that reads the state from one buffer and writes the new state to
+    /// the other, so `u` and `next` trade places from stage to stage.
+    fn integrate(
+        &self,
+        u: &mut Vec<T>,
+        du: &mut [T],
+        next: &mut Vec<T>,
+        steps: &[(f64, f64)],
+        bounds: Option<(f64, f64)>,
+    ) {
+        for len in [u.len(), du.len(), next.len()] {
+            assert_eq!(len, self.mesh.total_nodes);
+        }
+        const STAGES: usize = RK45_A.len();
+        let n_sweeps = STAGES * steps.len();
+        let modes: Vec<Vec<T>> = steps
+            .iter()
+            .flat_map(|&(t, dt)| RK45_C.map(|c| self.mode_coefficients(t + c * dt)))
+            .collect();
 
-        if self.runs_serially() {
-            let mut scratch = Scratch::new(self.op.n);
-            let elems = next.chunks_exact_mut(nn).zip(du.chunks_exact_mut(nn));
-            for (elem, (next, du)) in elems.enumerate() {
-                update(&mut scratch, elem, du, next);
-            }
-        } else {
-            let block = self.elems_per_task();
-            next.par_chunks_mut(block * nn)
-                .zip(du.par_chunks_mut(block * nn))
-                .enumerate()
-                .for_each(|(task, (next, du))| {
-                    let mut scratch = Scratch::new(self.op.n);
-                    let elems = next.chunks_exact_mut(nn).zip(du.chunks_exact_mut(nn));
-                    for (i, (next, du)) in elems.enumerate() {
-                        update(&mut scratch, task * block + i, du, next);
+        let nn = self.mesh.n_nodes_elem;
+        let n_elems = self.mesh.n_elems;
+        let (threads, block) = self.schedule(n_sweeps);
+        let states = [SharedNodes::new(u), SharedNodes::new(next)];
+        let du = SharedNodes::new(du);
+
+        run_sweeps(
+            threads,
+            n_sweeps,
+            n_elems.div_ceil(block),
+            || Scratch::new(self.op.n),
+            |scratch, sweep, task| {
+                let (step, stage) = (sweep / STAGES, sweep % STAGES);
+                let (t, dt) = steps[step];
+                let coef = (
+                    T::from_f64(RK45_A[stage]),
+                    T::from_f64(RK45_B[stage]),
+                    T::from_f64(dt),
+                );
+                // SAFETY: no block of this sweep writes to `states[sweep % 2]`, and `run_sweeps`
+                // keeps the sweeps before and after it, which do, from overlapping with this one.
+                let state = unsafe { states[sweep % 2].all() };
+                for elem in task * block..((task + 1) * block).min(n_elems) {
+                    let nodes = elem * nn..(elem + 1) * nn;
+                    // SAFETY: as above, and each element belongs to one block of the sweep.
+                    let (next, du) = unsafe {
+                        (
+                            states[(sweep + 1) % 2].range_mut(nodes.clone()),
+                            du.range_mut(nodes.clone()),
+                        )
+                    };
+                    self.element(state, elem, t + RK45_C[stage] * dt, &modes[sweep], scratch);
+                    stage_update(self.simd, coef, &scratch.rhs, &state[nodes], du, next);
+                    if let (Some(bounds), true) = (bounds, stage == STAGES - 1) {
+                        limit_element(&self.mesh, elem, next, bounds);
                     }
-                });
+                }
+            },
+        );
+        if n_sweeps % 2 == 1 {
+            std::mem::swap(u, next);
         }
     }
 
-    /// Cost of one RHS evaluation in the unit of the scheduling constants.
-    fn work(&self) -> usize {
-        self.mesh.total_nodes * self.op.n
+    /// Number of threads for a batch of `n_sweeps` sweeps over the mesh, and elements per block.
+    fn schedule(&self, n_sweeps: usize) -> (usize, usize) {
+        let work = self.mesh.total_nodes * self.op.n;
+        let threads = if work * n_sweeps < MIN_PARALLEL_WORK {
+            1
+        } else {
+            (work / WORK_PER_THREAD).clamp(1, max_threads())
+        };
+        let blocks = (work / WORK_PER_BLOCK).clamp(threads, MAX_BLOCKS_PER_THREAD * threads);
+        (threads, (self.mesh.n_elems / blocks).max(1))
+    }
+}
+
+/// Nodal buffer that the threads of [`run_sweeps`] read and write in turns.
+struct SharedNodes<'a, T> {
+    ptr: *mut T,
+    len: usize,
+    _borrow: PhantomData<&'a mut [T]>,
+}
+
+// SAFETY: access goes through `unsafe` methods whose callers rule out data races.
+unsafe impl<T: Send + Sync> Sync for SharedNodes<'_, T> {}
+
+impl<'a, T> SharedNodes<'a, T> {
+    fn new(nodes: &'a mut [T]) -> Self {
+        Self {
+            ptr: nodes.as_mut_ptr(),
+            len: nodes.len(),
+            _borrow: PhantomData,
+        }
     }
 
-    fn elems_per_task(&self) -> usize {
-        let threads = rayon::current_num_threads();
-        let tasks = (self.work() / WORK_PER_TASK).clamp(threads, MAX_TASKS_PER_THREAD * threads);
-        (self.mesh.n_elems / tasks).max(1)
+    /// # Safety
+    /// No slice from [`Self::range_mut`] may be alive at the same time.
+    unsafe fn all(&self) -> &[T] {
+        // SAFETY: `new` borrowed exactly this memory, and the caller rules out aliasing.
+        unsafe { slice::from_raw_parts(self.ptr, self.len) }
     }
 
-    fn runs_serially(&self) -> bool {
-        self.work() < MIN_PARALLEL_WORK.max(MIN_WORK_PER_THREAD * rayon::current_num_threads())
+    /// # Safety
+    /// No other slice of this buffer that overlaps `range` may be alive at the same time.
+    #[allow(clippy::mut_from_ref)]
+    unsafe fn range_mut(&self, range: Range<usize>) -> &mut [T] {
+        assert!(range.start <= range.end && range.end <= self.len);
+        // SAFETY: the range is in bounds, and the caller rules out aliasing.
+        unsafe { slice::from_raw_parts_mut(self.ptr.add(range.start), range.len()) }
     }
 }
 
@@ -421,16 +492,17 @@ impl<T: FloatScalar> ComputeBackend<T> for CpuBackend<T> {
     }
 
     fn limit(&self, u: &mut Self::Buffer, bounds: (f64, f64)) -> Result<(), Self::Error> {
-        let nn = self.mesh.n_nodes_elem;
+        let (threads, block) = self.schedule(1);
         let limit = |(elem, values): (usize, &mut [T])| {
             limit_element(&self.mesh, elem, values, bounds);
         };
-        if self.runs_serially() {
+        let nn = self.mesh.n_nodes_elem;
+        if threads == 1 {
             u.chunks_exact_mut(nn).enumerate().for_each(limit);
         } else {
             u.par_chunks_exact_mut(nn)
                 .enumerate()
-                .with_min_len(self.elems_per_task())
+                .with_min_len(block)
                 .for_each(limit);
         }
         Ok(())
@@ -448,7 +520,7 @@ impl<T: FloatScalar> ComputeBackend<T> for CpuBackend<T> {
 
         rhs.par_chunks_exact_mut(self.mesh.n_nodes_elem)
             .enumerate()
-            .with_min_len(self.elems_per_task())
+            .with_min_len(self.schedule(1).1)
             .for_each_init(
                 || Scratch::new(self.op.n),
                 |scratch, (elem, rhs_elem)| {
@@ -480,8 +552,6 @@ impl<T: FloatScalar> ComputeBackend<T> for CpuBackend<T> {
         Ok(())
     }
 
-    /// Fused variant of the default step: each stage writes the new state into `rhs` while
-    /// computing it, then swaps the two buffers.
     fn lsrk45_step(
         &self,
         u: &mut Self::Buffer,
@@ -490,23 +560,19 @@ impl<T: FloatScalar> ComputeBackend<T> for CpuBackend<T> {
         t: f64,
         dt: f64,
     ) -> Result<(), Self::Error> {
-        for buf in [&*u, &*du, &*rhs] {
-            assert_eq!(buf.len(), self.mesh.total_nodes);
-        }
-        let dt_t = T::from_f64(dt);
-        let mut stages = || {
-            for stage in 0..RK45_A.len() {
-                let (a, b) = (T::from_f64(RK45_A[stage]), T::from_f64(RK45_B[stage]));
-                self.fused_stage(u, du, rhs, t + RK45_C[stage] * dt, (a, b, dt_t));
-                std::mem::swap(u, rhs);
-            }
-        };
-        if self.runs_serially() {
-            stages();
-        } else {
-            // Enter the pool once per step instead of once per stage.
-            rayon::scope(|_| stages());
-        }
+        self.integrate(u, du, rhs, &[(t, dt)], None);
+        Ok(())
+    }
+
+    fn lsrk45_steps(
+        &self,
+        u: &mut Self::Buffer,
+        du: &mut Self::Buffer,
+        rhs: &mut Self::Buffer,
+        steps: &[(f64, f64)],
+        bounds: Option<(f64, f64)>,
+    ) -> Result<(), Self::Error> {
+        self.integrate(u, du, rhs, steps, bounds);
         Ok(())
     }
 }

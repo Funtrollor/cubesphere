@@ -17,5 +17,6 @@
 
 pub mod backend;
 mod kernel;
+mod team;
 
 pub use backend::{CpuBackend, MAX_ORDER};
