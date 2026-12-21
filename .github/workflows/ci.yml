@@ -56,6 +56,15 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: cargo doc --workspace --no-deps --locked
 
+  package:
+    name: package for crates.io
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo package --workspace --locked
+
   msrv:
     name: MSRV (1.87)
     runs-on: ubuntu-latest
@@ -78,7 +87,7 @@ jobs:
       - uses: actions/setup-python@v7
         with:
           python-version: "3.12"
-      - run: pip install numpy matplotlib pillow
+      - run: pip install numpy matplotlib pillow vtk
       - run: cargo build --release --locked -p cubesphere-cli
       - name: Generate sample data
         run: |
@@ -92,3 +101,9 @@ jobs:
           python scripts/plot_grids.py --k 2 --order 2 -o out/grids.png
           python scripts/pvd_to_gif.py out/anim/frame.pvd -o out/anim.gif
           ls -l out/h.png out/grids.png out/anim.gif
+      - name: Read the output with VTK
+        run: |
+          ./target/release/cubesphere run --k 3 --order 4 --radius 2.5 --precision f32 \
+            --periods 0.1 --frames 1 --pvd-dir out/anim32
+          python scripts/check_vtu.py out/anim/*.vtu
+          python scripts/check_vtu.py --radius 2.5 out/anim32/*.vtu

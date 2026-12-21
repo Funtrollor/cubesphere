@@ -348,6 +348,7 @@ Three Python scripts in [`scripts/`](scripts/) make figures without ParaView. Th
 | [`plot_convergence.py`](scripts/plot_convergence.py) | CSV files from `cubesphere converge --csv-out` | convergence curves; detects h/p/t mode and adds `O(h^{p+1})` or `O(Δt⁴)` reference lines |
 | [`plot_grids.py`](scripts/plot_grids.py) | `--k`, `--order` | 3-D grids for both projections, using the solver's face mapping |
 | [`pvd_to_gif.py`](scripts/pvd_to_gif.py) | `frame.pvd` from `cubesphere run --pvd-dir` | longitude–latitude animated GIF with a fixed colour scale |
+| [`check_vtu.py`](scripts/check_vtu.py) | `.vtu` files | checks the files with the official VTK library (needs `pip install vtk`) |
 
 ```bash
 pip install numpy matplotlib pillow
