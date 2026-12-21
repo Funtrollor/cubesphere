@@ -42,8 +42,7 @@ fn test_freestream_preservation_constant_field() {
             &SimulationConfig {
                 cfl: 0.5,
                 periods: 0.5,
-                t_final: None,
-                save_frames: 0,
+                ..SimulationConfig::default()
             },
         )
         .unwrap();
@@ -103,8 +102,7 @@ fn test_exact_discrete_global_mass_conservation() {
             &SimulationConfig {
                 cfl: 0.5,
                 periods: 0.5,
-                t_final: None,
-                save_frames: 0,
+                ..SimulationConfig::default()
             },
         )
         .unwrap();
@@ -134,8 +132,7 @@ fn test_exact_discrete_global_mass_conservation() {
         &SimulationConfig {
             cfl: 0.5,
             periods: 0.5,
-            t_final: None,
-            save_frames: 0,
+            ..SimulationConfig::default()
         },
     )
     .unwrap();
@@ -158,8 +155,7 @@ fn test_single_element_regression_vs_notebook() {
     let sim_cfg = SimulationConfig {
         cfl: 0.5,
         periods: 1.0,
-        t_final: None,
-        save_frames: 0,
+        ..SimulationConfig::default()
     };
 
     let mut prev_l2 = f64::INFINITY;
@@ -200,8 +196,7 @@ fn test_multi_element_h_refinement_and_polar_p_refinement() {
     let sim_cfg = SimulationConfig {
         cfl: 0.5,
         periods: 1.0,
-        t_final: None,
-        save_frames: 0,
+        ..SimulationConfig::default()
     };
 
     let mut errs = Vec::new();
@@ -257,8 +252,7 @@ fn test_nair_lauritzen_full_cycle_return_and_convergence() {
     let sim_cfg = SimulationConfig {
         cfl: 0.5,
         periods: 1.0,
-        t_final: None,
-        save_frames: 0,
+        ..SimulationConfig::default()
     };
 
     let mut l2_errs = Vec::new();
@@ -305,8 +299,7 @@ fn test_f32_vs_f64_parity() {
     let sim_cfg = SimulationConfig {
         cfl: 0.5,
         periods: 0.25,
-        t_final: None,
-        save_frames: 0,
+        ..SimulationConfig::default()
     };
 
     let mesh64 = Arc::new(CubedSphereMesh::<f64>::from_config(cfg));
@@ -345,8 +338,7 @@ fn test_spatial_fourth_order_convergence_p3() {
     let sim_cfg = SimulationConfig {
         cfl: 0.5,
         periods: 1.0,
-        t_final: None,
-        save_frames: 0,
+        ..SimulationConfig::default()
     };
 
     let mut l2_errs = Vec::new();
@@ -396,8 +388,7 @@ fn test_temporal_fourth_order_convergence_lsrk45() {
     let sim_cfg = SimulationConfig {
         cfl: 0.5,
         periods: 0.25,
-        t_final: None,
-        save_frames: 0,
+        ..SimulationConfig::default()
     };
 
     let dts = [2.5e-4, 1.25e-4, 6.25e-5];
@@ -596,8 +587,8 @@ fn test_flux_energy_evolution_upwind_dissipates_central_conserves() {
     let sim_cfg = SimulationConfig {
         cfl: 0.5,
         periods: 1.0,
-        t_final: None,
         save_frames: 10,
+        ..SimulationConfig::default()
     };
 
     let run = |flux: NumericalFlux| {

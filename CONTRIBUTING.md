@@ -36,6 +36,7 @@ cargo doc --workspace --no-deps
 
 Guidelines:
 - **Numerical changes need evidence.** If you touch the discretization, the fluxes, or the time integration, add or update a test in `crates/cubesphere-backend-cpu/tests/solver_verification.rs` (convergence order, mass conservation, or energy behaviour) and put the before/after error norms in the PR description.
+- **Performance changes need numbers.** Report `cubesphere bench` before and after. `tests/kernel_equivalence.rs` compares the optimized kernel with a direct transcription of the scheme; keep that reference simple.
 - **Public items need docs.** Library crates use `#![warn(missing_docs)]`, so CI fails on undocumented public items.
 - **Keep the CPU and CUDA backends in sync.** A change to the RHS must be mirrored in `cubesphere-backend-cuda` and checked with `gpu_parity` if you have an NVIDIA GPU. If you don't, say so in the PR and a maintainer will run it.
 - Update `CHANGELOG.md` under `[Unreleased]`.

@@ -19,31 +19,37 @@ import numpy as np
 from PIL import Image
 
 
+VTK_DTYPES = {"Float32": "<f4", "Float64": "<f8"}
+
+
 def load_vtu_frame(vtu_path: Path, field: str) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """Parse ASCII Points and the named PointData DataArray from a .vtu file."""
-    root = ET.parse(vtu_path).getroot()
+    """Read Points and the named PointData array from a raw-appended .vtu file written by cubesphere."""
+    data = vtu_path.read_bytes()
+    marker = b'<AppendedData encoding="raw">'
+    split = data.find(marker)
+    if split < 0:
+        raise ValueError(f"No raw <AppendedData> block in {vtu_path}")
+    # The binary block is not valid XML, so parse only the header and close the root element.
+    root = ET.fromstring(data[:split] + b"</VTKFile>")
+    if root.attrib.get("byte_order") != "LittleEndian" or root.attrib.get("header_type") != "UInt64":
+        raise ValueError(f"Expected LittleEndian data with UInt64 headers in {vtu_path}")
+    start = data.index(b"_", split + len(marker)) + 1
+
+    def read_array(element: ET.Element) -> np.ndarray:
+        begin = start + int(element.attrib["offset"])
+        n_bytes = int.from_bytes(data[begin : begin + 8], "little")
+        dtype = np.dtype(VTK_DTYPES[element.attrib["type"]])
+        return np.frombuffer(data, dtype, count=n_bytes // dtype.itemsize, offset=begin + 8).astype(float)
 
     pts_el = root.find(".//Points/DataArray")
-    if pts_el is None or pts_el.text is None:
+    field_el = next((a for a in root.findall(".//PointData/DataArray") if a.attrib.get("Name") == field), None)
+    if pts_el is None:
         raise ValueError(f"Missing <Points><DataArray> in {vtu_path}")
-    if pts_el.attrib.get("NumberOfComponents") != "3":
-        raise ValueError(f"Expected NumberOfComponents='3' in {vtu_path}")
-    if pts_el.attrib.get("format", "ascii").lower() != "ascii":
-        raise ValueError(f"Expected ASCII Points DataArray in {vtu_path}")
-
-    pts = np.array(pts_el.text.split(), dtype=float).reshape(-1, 3)
-
-    field_el = None
-    for arr in root.findall(".//PointData/DataArray"):
-        if arr.attrib.get("Name") == field:
-            field_el = arr
-            break
-    if field_el is None or field_el.text is None:
+    if field_el is None:
         raise ValueError(f"Field '{field}' not found in {vtu_path}")
-    if field_el.attrib.get("format", "ascii").lower() != "ascii":
-        raise ValueError(f"Expected ASCII PointData '{field}' in {vtu_path}")
 
-    values = np.array(field_el.text.split(), dtype=float)
+    pts = read_array(pts_el).reshape(-1, 3)
+    values = read_array(field_el)
     if len(values) != len(pts):
         raise ValueError(f"Field length {len(values)} != points count {len(pts)} in {vtu_path}")
 

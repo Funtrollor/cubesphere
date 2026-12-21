@@ -1,32 +1,45 @@
 //! VTK XML (`.vtu`) and ParaView time-series (`.pvd`) writers.
 
+use std::fmt::Write as _;
 use std::fs::{self, File};
 use std::io::{self, BufWriter, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use cubesphere_core::{CubedSphereMesh, FloatScalar};
+
+/// `Float32` or `Float64`, whichever stores `T` without loss.
+fn vtk_float<T: FloatScalar>() -> (&'static str, usize) {
+    if size_of::<T>() <= 4 {
+        ("Float32", 4)
+    } else {
+        ("Float64", 8)
+    }
+}
+
+fn write_float<T: FloatScalar>(w: &mut impl Write, v: T) -> io::Result<()> {
+    if size_of::<T>() <= 4 {
+        w.write_all(&(v.to_f64() as f32).to_le_bytes())
+    } else {
+        w.write_all(&v.to_f64().to_le_bytes())
+    }
+}
 
 /// Writes the spectral-element cubed-sphere mesh and scalar point fields to a VTK XML `.vtu` file.
 ///
 /// Subdivides each `(p + 1) x (p + 1)` element in `[elem][j][i]` order into `p x p` `VTK_QUAD`
-/// sub-cells and formats nodal `xyz` and `fields` values as `f64` ASCII for ParaView.
+/// sub-cells. Arrays are stored as raw little-endian appended data, which ParaView and VTK read
+/// directly; coordinates and fields keep the precision of `T` bit for bit.
 ///
 /// # Errors
 ///
-/// Returns `io::ErrorKind::InvalidInput` if any slice in `fields` does not match `mesh.total_nodes`,
-/// or an `io::Error` if creating directories, creating `path`, or writing fails.
+/// Returns `io::ErrorKind::InvalidInput` if any slice in `fields` does not match `mesh.total_nodes`
+/// or a field name contains XML markup, or an `io::Error` if creating directories, creating `path`,
+/// or writing fails.
 pub fn write_vtu<T: FloatScalar>(
     path: impl AsRef<Path>,
     mesh: &CubedSphereMesh<T>,
     fields: &[(&str, &[T])],
 ) -> io::Result<()> {
-    let path = path.as_ref();
-    if let Some(parent) = path.parent() {
-        if !parent.as_os_str().is_empty() {
-            fs::create_dir_all(parent)?;
-        }
-    }
-
     for &(name, slice) in fields {
         if slice.len() != mesh.total_nodes {
             return Err(io::Error::new(
@@ -38,163 +51,183 @@ pub fn write_vtu<T: FloatScalar>(
                 ),
             ));
         }
+        if name.contains(['<', '>', '&', '"']) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("VTK field name '{name}' contains XML markup"),
+            ));
+        }
     }
 
     let n = mesh.n_nodes_1d;
     let p = mesh.reference.order;
     let n_points = mesh.total_nodes;
     let n_cells = mesh.n_elems * p * p;
+    let (float, float_bytes) = vtk_float::<T>();
 
-    let file = File::create(path)?;
-    let mut w = BufWriter::new(file);
+    // Every appended block is a u64 byte count followed by the data.
+    let mut offset = 0;
+    let mut data_array = |ty: &str, attributes: &str, bytes: usize| {
+        let tag = format!(
+            "<DataArray type=\"{ty}\" {attributes} format=\"appended\" offset=\"{offset}\"/>"
+        );
+        offset += 8 + bytes;
+        tag
+    };
 
-    writeln!(w, "<?xml version=\"1.0\"?>")?;
-    writeln!(
-        w,
-        "<VTKFile type=\"UnstructuredGrid\" version=\"0.1\" byte_order=\"LittleEndian\">"
-    )?;
-    writeln!(w, "  <UnstructuredGrid>")?;
-    writeln!(
-        w,
-        "    <Piece NumberOfPoints=\"{n_points}\" NumberOfCells=\"{n_cells}\">"
-    )?;
-
-    // PointData
-    if !fields.is_empty() {
-        writeln!(w, "      <PointData Scalars=\"{}\">", fields[0].0)?;
-        for &(name, slice) in fields {
-            writeln!(
-                w,
-                "        <DataArray type=\"Float64\" Name=\"{name}\" format=\"ascii\">"
-            )?;
-            for chunk in slice.chunks(6) {
-                write!(w, "         ")?;
-                for val in chunk {
-                    write!(w, " {:.12e}", val.to_f64())?;
-                }
-                writeln!(w)?;
-            }
-            writeln!(w, "        </DataArray>")?;
+    let mut header = String::new();
+    let _ = writeln!(
+        header,
+        "<?xml version=\"1.0\"?>\n\
+         <VTKFile type=\"UnstructuredGrid\" version=\"1.0\" byte_order=\"LittleEndian\" header_type=\"UInt64\">\n\
+         <UnstructuredGrid>\n\
+         <Piece NumberOfPoints=\"{n_points}\" NumberOfCells=\"{n_cells}\">"
+    );
+    if let Some((first, _)) = fields.first() {
+        let _ = writeln!(header, "<PointData Scalars=\"{first}\">");
+        for (name, _) in fields {
+            let tag = data_array(float, &format!("Name=\"{name}\""), float_bytes * n_points);
+            let _ = writeln!(header, "{tag}");
         }
-        writeln!(w, "      </PointData>")?;
+        let _ = writeln!(header, "</PointData>");
     }
+    let points = data_array(
+        float,
+        "NumberOfComponents=\"3\"",
+        3 * float_bytes * n_points,
+    );
+    let connectivity = data_array("Int64", "Name=\"connectivity\"", 32 * n_cells);
+    let offsets = data_array("Int64", "Name=\"offsets\"", 8 * n_cells);
+    let types = data_array("UInt8", "Name=\"types\"", n_cells);
+    let _ = write!(
+        header,
+        "<Points>\n{points}\n</Points>\n\
+         <Cells>\n{connectivity}\n{offsets}\n{types}\n</Cells>\n\
+         </Piece>\n</UnstructuredGrid>\n<AppendedData encoding=\"raw\">\n_"
+    );
 
-    // Points
-    writeln!(w, "      <Points>")?;
-    writeln!(
-        w,
-        "        <DataArray type=\"Float64\" NumberOfComponents=\"3\" format=\"ascii\">"
-    )?;
+    let path = path.as_ref();
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let mut w = BufWriter::with_capacity(1 << 18, File::create(path)?);
+    w.write_all(header.as_bytes())?;
+
+    let block = |w: &mut BufWriter<File>, bytes: usize| w.write_all(&(bytes as u64).to_le_bytes());
+    for (_, values) in fields {
+        block(&mut w, float_bytes * n_points)?;
+        for &v in *values {
+            write_float(&mut w, v)?;
+        }
+    }
+    block(&mut w, 3 * float_bytes * n_points)?;
     for idx in 0..n_points {
-        writeln!(
-            w,
-            "          {:.12e} {:.12e} {:.12e}",
-            mesh.xyz[0][idx].to_f64(),
-            mesh.xyz[1][idx].to_f64(),
-            mesh.xyz[2][idx].to_f64()
-        )?;
+        for axis in &mesh.xyz {
+            write_float(&mut w, axis[idx])?;
+        }
     }
-    writeln!(w, "        </DataArray>")?;
-    writeln!(w, "      </Points>")?;
-
-    // Cells
-    writeln!(w, "      <Cells>")?;
-    writeln!(
-        w,
-        "        <DataArray type=\"Int32\" Name=\"connectivity\" format=\"ascii\">"
-    )?;
+    block(&mut w, 32 * n_cells)?;
     for elem in 0..mesh.n_elems {
-        let base = elem * mesh.n_nodes_elem;
         for j in 0..p {
             for i in 0..p {
-                let n0 = base + j * n + i;
-                let n1 = base + j * n + (i + 1);
-                let n2 = base + (j + 1) * n + (i + 1);
-                let n3 = base + (j + 1) * n + i;
-                writeln!(w, "          {n0} {n1} {n2} {n3}")?;
+                let corner = mesh.node_idx(elem, i, j);
+                for node in [corner, corner + 1, corner + n + 1, corner + n] {
+                    w.write_all(&(node as i64).to_le_bytes())?;
+                }
             }
         }
     }
-    writeln!(w, "        </DataArray>")?;
-
-    writeln!(
-        w,
-        "        <DataArray type=\"Int32\" Name=\"offsets\" format=\"ascii\">"
-    )?;
-    for c in 1..=n_cells {
-        if c % 16 == 1 {
-            write!(w, "         ")?;
-        }
-        write!(w, " {}", c * 4)?;
-        if c % 16 == 0 || c == n_cells {
-            writeln!(w)?;
-        }
+    block(&mut w, 8 * n_cells)?;
+    for cell in 1..=n_cells as i64 {
+        w.write_all(&(4 * cell).to_le_bytes())?;
     }
-    writeln!(w, "        </DataArray>")?;
+    block(&mut w, n_cells)?;
+    const VTK_QUAD: u8 = 9;
+    w.write_all(&vec![VTK_QUAD; n_cells])?;
 
-    writeln!(
-        w,
-        "        <DataArray type=\"UInt8\" Name=\"types\" format=\"ascii\">"
-    )?;
-    for c in 1..=n_cells {
-        if c % 24 == 1 {
-            write!(w, "         ")?;
-        }
-        write!(w, " 9")?; // VTK_QUAD
-        if c % 24 == 0 || c == n_cells {
-            writeln!(w)?;
-        }
-    }
-    writeln!(w, "        </DataArray>")?;
-
-    writeln!(w, "      </Cells>")?;
-    writeln!(w, "    </Piece>")?;
-    writeln!(w, "  </UnstructuredGrid>")?;
-    writeln!(w, "</VTKFile>")?;
-    w.flush()?;
-    Ok(())
+    w.write_all(b"\n</AppendedData>\n</VTKFile>\n")?;
+    w.flush()
 }
 
-/// Writes a time-series of `.vtu` files (`{prefix}_{idx:04}.vtu`) plus a ParaView `.pvd` index
-/// file (`{prefix}.pvd`) into `out_dir`, storing each `(time, state)` frame under field name `"phi"`.
+/// Incremental ParaView time series: numbered `.vtu` frames plus a `.pvd` index.
+///
+/// The index is rewritten after every frame, so an interrupted run leaves a readable series.
+#[derive(Debug)]
+pub struct PvdSeries {
+    dir: PathBuf,
+    prefix: String,
+    datasets: String,
+    n_frames: usize,
+}
+
+impl PvdSeries {
+    /// Creates `out_dir` if needed and starts an empty series named `prefix`.
+    /// # Errors
+    /// Returns an `io::Error` if the directory cannot be created.
+    pub fn create(out_dir: impl Into<PathBuf>, prefix: &str) -> io::Result<Self> {
+        let dir = out_dir.into();
+        fs::create_dir_all(&dir)?;
+        Ok(Self {
+            dir,
+            prefix: prefix.to_string(),
+            datasets: String::new(),
+            n_frames: 0,
+        })
+    }
+
+    /// Writes `{prefix}_{index:04}.vtu` with `fields` and adds it to `{prefix}.pvd` at `time`.
+    /// # Errors
+    /// Same as [`write_vtu`].
+    pub fn push<T: FloatScalar>(
+        &mut self,
+        time: f64,
+        mesh: &CubedSphereMesh<T>,
+        fields: &[(&str, &[T])],
+    ) -> io::Result<()> {
+        let file = format!("{}_{:04}.vtu", self.prefix, self.n_frames);
+        write_vtu(self.dir.join(&file), mesh, fields)?;
+        let _ = writeln!(
+            self.datasets,
+            "    <DataSet timestep=\"{time:.12e}\" group=\"\" part=\"0\" file=\"{file}\"/>"
+        );
+        self.n_frames += 1;
+        fs::write(
+            self.path(),
+            format!(
+                "<?xml version=\"1.0\"?>\n\
+                 <VTKFile type=\"Collection\" version=\"0.1\" byte_order=\"LittleEndian\">\n  \
+                 <Collection>\n{}  </Collection>\n</VTKFile>\n",
+                self.datasets
+            ),
+        )
+    }
+
+    /// Location of the `.pvd` index file.
+    pub fn path(&self) -> PathBuf {
+        self.dir.join(format!("{}.pvd", self.prefix))
+    }
+
+    /// Number of frames written so far.
+    pub fn n_frames(&self) -> usize {
+        self.n_frames
+    }
+}
+
+/// Writes already collected `(time, state)` frames as a [`PvdSeries`] with the field name `"phi"`.
 ///
 /// # Errors
 ///
-/// Returns `io::ErrorKind::InvalidInput` if any frame slice length differs from `mesh.total_nodes`,
-/// or an `io::Error` on filesystem or write failures.
+/// Same as [`write_vtu`].
 pub fn write_pvd_series<T: FloatScalar>(
     out_dir: impl AsRef<Path>,
     prefix: &str,
     mesh: &CubedSphereMesh<T>,
     frames: &[(f64, &[T])],
 ) -> io::Result<()> {
-    let dir = out_dir.as_ref();
-    fs::create_dir_all(dir)?;
-
-    let pvd_path = dir.join(format!("{prefix}.pvd"));
-    let pvd_file = File::create(pvd_path)?;
-    let mut pvd = BufWriter::new(pvd_file);
-
-    writeln!(pvd, "<?xml version=\"1.0\"?>")?;
-    writeln!(
-        pvd,
-        "<VTKFile type=\"Collection\" version=\"0.1\" byte_order=\"LittleEndian\">"
-    )?;
-    writeln!(pvd, "  <Collection>")?;
-
-    for (idx, &(time, state)) in frames.iter().enumerate() {
-        let frame_name = format!("{prefix}_{idx:04}.vtu");
-        let frame_path = dir.join(&frame_name);
-        write_vtu(&frame_path, mesh, &[("phi", state)])?;
-        writeln!(
-            pvd,
-            "    <DataSet timestep=\"{time:.12e}\" group=\"\" part=\"0\" file=\"{frame_name}\"/>"
-        )?;
+    let mut series = PvdSeries::create(out_dir.as_ref(), prefix)?;
+    for &(time, state) in frames {
+        series.push(time, mesh, &[("phi", state)])?;
     }
-
-    writeln!(pvd, "  </Collection>")?;
-    writeln!(pvd, "</VTKFile>")?;
-    pvd.flush()?;
     Ok(())
 }
 
@@ -224,7 +257,8 @@ mod tests {
             &[("phi", &phi0), ("sqrt_g", &mesh.sqrt_g)],
         )
         .unwrap();
-        let vtu_xml = fs::read_to_string(&vtu_path).unwrap();
+        let bytes = fs::read(&vtu_path).unwrap();
+        let vtu_xml = String::from_utf8_lossy(&bytes);
         assert!(vtu_xml.contains("<VTKFile type=\"UnstructuredGrid\""));
         let expected_cells = mesh.n_elems * 3 * 3;
         assert!(vtu_xml.contains(&format!(
@@ -233,6 +267,31 @@ mod tests {
         )));
         assert!(vtu_xml.contains("Name=\"phi\""));
         assert!(vtu_xml.contains("Name=\"sqrt_g\""));
+
+        // The appended blocks sit at their declared offsets and hold the exact values.
+        let marker = b"<AppendedData encoding=\"raw\">\n_";
+        let start = bytes
+            .windows(marker.len())
+            .position(|w| w == marker)
+            .unwrap()
+            + marker.len();
+        let u64_at = |at: usize| u64::from_le_bytes(bytes[at..at + 8].try_into().unwrap());
+        let block = 8 * mesh.total_nodes;
+        let sqrt_g_at = start + 8 + block;
+        assert!(vtu_xml.contains(&format!(
+            "Name=\"sqrt_g\" format=\"appended\" offset=\"{}\"",
+            8 + block
+        )));
+        assert_eq!(u64_at(start), block as u64);
+        assert_eq!(u64_at(sqrt_g_at), block as u64);
+        for (k, v) in mesh.sqrt_g.iter().enumerate() {
+            assert_eq!(u64_at(sqrt_g_at + 8 + 8 * k), v.to_bits());
+        }
+        let cells_at = sqrt_g_at + 8 + block + 8 + 3 * block;
+        assert_eq!(u64_at(cells_at), 32 * expected_cells as u64);
+        let types_at = cells_at + 8 + 32 * expected_cells + 8 + 8 * expected_cells;
+        assert_eq!(u64_at(types_at), expected_cells as u64);
+        assert!(bytes[types_at + 8 + expected_cells..].starts_with(b"\n</AppendedData>"));
 
         write_pvd_series(&dir, "traj", &mesh, &[(0.0, &phi0), (0.5, &phi1)]).unwrap();
         let pvd_xml = fs::read_to_string(dir.join("traj.pvd")).unwrap();

@@ -1,0 +1,19 @@
+[package]
+name = "cubesphere"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+readme.workspace = true
+rust-version.workspace = true
+keywords.workspace = true
+categories.workspace = true
+description = "High-order cubed-sphere spectral element solver for transport on the sphere"
+
+[dependencies]
+cubesphere-core = { workspace = true }
+cubesphere-equations = { workspace = true }
+cubesphere-solver = { workspace = true }
+cubesphere-backend-cpu = { workspace = true }
+cubesphere-io = { workspace = true }

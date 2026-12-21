@@ -5,6 +5,9 @@ use std::f64::consts::PI;
 use cubesphere_core::great_circle_distance;
 use serde::{Deserialize, Serialize};
 
+#[allow(unused_imports)] // for the documentation links
+use crate::suite::{CorrelatedCosineBells, CosineBells, GaussianHills, SlottedCylinders};
+
 /// Supported initial scalar field presets for CLI / configuration.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
@@ -16,6 +19,14 @@ pub enum InitialKind {
     CosineBell,
     /// Twin symmetric Gaussian bells for deformational flow ([`TwinGaussianBells`]).
     TwinGaussian,
+    /// Smooth field of the standard transport test suite ([`GaussianHills`]).
+    GaussianHills,
+    /// `C^1` field of the standard transport test suite ([`CosineBells`]).
+    CosineBells,
+    /// Nonlinear function of [`Self::CosineBells`] for mixing tests ([`CorrelatedCosineBells`]).
+    CorrelatedCosineBells,
+    /// Discontinuous field of the standard transport test suite ([`SlottedCylinders`]).
+    SlottedCylinders,
     /// Uniform constant scalar field for freestream preservation ([`ConstantField`]).
     Constant,
 }

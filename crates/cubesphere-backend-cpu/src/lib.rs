@@ -16,5 +16,6 @@
 //! ```
 
 pub mod backend;
+mod kernel;
 
-pub use backend::CpuBackend;
+pub use backend::{CpuBackend, MAX_ORDER};

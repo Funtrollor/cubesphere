@@ -18,10 +18,16 @@
 
 pub mod advection;
 pub mod initial;
+pub mod suite;
 pub mod wind;
 
 pub use advection::{Equation, ScalarAdvection};
 pub use initial::{
     ConstantField, CosineBell, GaussianBell, InitialKind, ScalarField, TwinGaussianBells,
 };
-pub use wind::{NairLauritzenFlow, SolidBodyRotation, WindDescriptor, WindField, WindKind};
+pub use suite::{
+    CorrelatedCosineBells, CosineBells, DivergentFlow, GaussianHills, SlottedCylinders,
+};
+pub use wind::{
+    NairLauritzenFlow, SeparableWind, SolidBodyRotation, WindDescriptor, WindField, WindKind,
+};
