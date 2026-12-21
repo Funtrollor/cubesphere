@@ -32,8 +32,43 @@ pub(crate) fn max_threads() -> usize {
     rayon::current_num_threads().min(hardware - hardware / 8)
 }
 
+/// One thread's share of the blocks. Its own cache line, since that thread updates it all the time.
+#[repr(align(128))]
+struct Share {
+    first_block: usize,
+    len: usize,
+    /// Blocks claimed so far over all sweeps, in order.
+    claimed: AtomicUsize,
+}
+
+impl Share {
+    /// Claims the next block of `sweep`, unless they are all taken.
+    fn claim(&self, sweep: usize) -> Option<usize> {
+        let end = (sweep + 1) * self.len;
+        let mut claimed = self.claimed.load(Ordering::Relaxed);
+        loop {
+            if claimed >= end {
+                return None;
+            }
+            match self.claimed.compare_exchange_weak(
+                claimed,
+                claimed + 1,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => break,
+                Err(current) => claimed = current,
+            }
+        }
+        Some(self.first_block + claimed - sweep * self.len)
+    }
+}
+
 /// Calls `work(state, sweep, block)` once for every pair, on up to `threads` threads of the current
 /// Rayon pool, each with its own `init()` state. The blocks of one sweep run concurrently.
+///
+/// Each thread works on the same share of the blocks in every sweep, which keeps their data in its
+/// cache, and then helps the others.
 ///
 /// A sweep starts only after all blocks of the previous one have returned, and their memory writes
 /// are visible to it. Callers may rely on this for memory safety.
@@ -44,24 +79,35 @@ pub(crate) fn run_sweeps<S>(
     init: impl Fn() -> S + Sync,
     work: impl Fn(&mut S, usize, usize) + Sync,
 ) {
-    // Ticket `sweep * n_blocks + block` stands for one call. A thread holding a ticket waits only
-    // for earlier tickets, which running threads hold, so late or missing threads block nobody.
-    let next_ticket = AtomicUsize::new(0);
+    let shares: Vec<Share> = (0..threads)
+        .map(|k| {
+            let first_block = k * n_blocks / threads;
+            Share {
+                first_block,
+                len: (k + 1) * n_blocks / threads - first_block,
+                claimed: AtomicUsize::new(0),
+            }
+        })
+        .collect();
+    let joined = AtomicUsize::new(0);
     let finished = AtomicUsize::new(0);
     let aborted = AtomicBool::new(false);
 
     let participate = || {
         let _guard = AbortOnPanic(&aborted);
         let mut state = init();
-        loop {
-            let ticket = next_ticket.fetch_add(1, Ordering::Relaxed);
-            let (sweep, block) = (ticket / n_blocks, ticket % n_blocks);
-            if sweep >= n_sweeps {
-                return;
+        let own = joined.fetch_add(1, Ordering::Relaxed);
+        for sweep in 0..n_sweeps {
+            for share in shares[own..].iter().chain(&shares[..own]) {
+                while let Some(block) = share.claim(sweep) {
+                    work(&mut state, sweep, block);
+                    finished.fetch_add(1, Ordering::Release);
+                }
             }
+            // Only claimed blocks are left, and running threads hold those, so late or missing
+            // threads block nobody. `Acquire` pairs with the `Release` of every finished block.
             let mut spins = 0;
-            // `Acquire` pairs with the `Release` below, for every block of the previous sweep.
-            while finished.load(Ordering::Acquire) < sweep * n_blocks {
+            while finished.load(Ordering::Acquire) < (sweep + 1) * n_blocks {
                 if aborted.load(Ordering::Relaxed) {
                     return;
                 }
@@ -72,8 +118,6 @@ pub(crate) fn run_sweeps<S>(
                     thread::yield_now();
                 }
             }
-            work(&mut state, sweep, block);
-            finished.fetch_add(1, Ordering::Release);
         }
     };
 
@@ -96,7 +140,7 @@ mod tests {
 
     #[test]
     fn test_sweeps_run_in_order_and_every_block_once() {
-        for (threads, n_blocks) in [(1, 3), (4, 1), (4, 7), (16, 50)] {
+        for (threads, n_blocks) in [(1, 3), (4, 1), (4, 7), (16, 50), (64, 5)] {
             let n_sweeps = 200;
             let calls: Vec<_> = (0..n_blocks).map(|_| AtomicUsize::new(0)).collect();
             run_sweeps(

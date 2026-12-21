@@ -31,7 +31,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ### Changed
 - **Breaking:** crates renamed from `cs-*` to `cubesphere-*` (`cubesphere-core`, `cubesphere-equations`, `cubesphere-solver`, `cubesphere-backend-cpu`, `cubesphere-io`, `cubesphere-cli`, `cubesphere-backend-cuda`). The CLI binary is now `cubesphere`.
-- The CPU backend is 3 to 8 times faster on meshes of 10,000 to 400,000 nodes (f64, 24 threads on Windows; far more in virtual machines such as WSL2, where many threads used to be slower than one): order-specialized AVX2 + FMA kernels chosen at run time, one fused sweep per Runge-Kutta stage, precomputed wind modes, and threads that stay awake for a whole batch of time steps. Results change only at round-off level and may differ between CPUs at that level.
+- The CPU backend is 5 to 11 times faster on meshes of 10,000 to 400,000 nodes (f64, 24 threads on Windows; far more in virtual machines such as WSL2, where many threads used to be slower than one): order-specialized AVX2 + FMA kernels chosen at run time, one fused sweep per Runge-Kutta stage, precomputed wind modes, and threads that stay awake for a whole batch of time steps, each on its own share of the mesh. Results change only at round-off level and may differ between CPUs at that level.
 - The default CFL number is 1.25 instead of 0.5 (`DEFAULT_CFL`), so runs take 60% fewer steps. Set 0.5 to reproduce earlier output.
 - **Breaking:** `SimulationConfig` has the new field `limiter`; `WindKind` and `InitialKind` have new variants.
 - **Breaking:** the `run_lsrk45_*` functions return `SimulationError<B::Error>` and no longer panic on invalid settings.

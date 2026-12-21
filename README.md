@@ -21,7 +21,7 @@ It solves the scalar advection equation `∂φ/∂t + ∇·(φu) = 0` on a spher
 - **Carpenter–Kennedy low-storage RK45** time stepping with Neumaier-compensated time accumulation,
   which reaches the f64 round-off floor (L2 ≈ 3e-14);
 - generic **`f64` / `f32`** precision and a multi-core CPU backend (Rayon, with AVX2 + FMA selected at run
-  time) that sustains up to 1.8 billion f64 node updates per second on a 12-core desktop;
+  time) that sustains up to 2.5 billion f64 node updates per second on a 12-core desktop;
 - binary **VTK** (ParaView), **CSV** and **JSON** output, written while the run progresses.
 
 Verified: exponential p-convergence, `O(h^{p+1})` h-convergence, 4th-order temporal convergence,
@@ -318,11 +318,11 @@ Throughput in million node updates per second (MDOF-stages/s); one LSRK45 step h
 
 | mesh | DOFs | solid body, f64 | solid body, f32 | deformational, f64 | f64, one thread |
 | --- | --- | --- | --- | --- | --- |
-| K = 4, p = 4 | 2,400 | 544 | 521 | 405 | 194 |
-| K = 8, p = 4 | 9,600 | 814 | 932 | 717 | 195 |
-| K = 16, p = 4 | 38,400 | 1139 | 1222 | 887 | 193 |
-| K = 16, p = 8 | 124,416 | 1556 | 2192 | 1239 | 313 |
-| K = 32, p = 7 | 393,216 | 1747 | 2440 | 1337 | 313 |
+| K = 4, p = 4 | 2,400 | 630 | 552 | 359 | 195 |
+| K = 8, p = 4 | 9,600 | 1058 | 1047 | 740 | 194 |
+| K = 16, p = 4 | 38,400 | 1386 | 1414 | 991 | 194 |
+| K = 16, p = 8 | 124,416 | 2225 | 2398 | 1655 | 278 |
+| K = 32, p = 7 | 393,216 | 2532 | 2783 | 1321 | 323 |
 
 Measured on Windows 11; values are medians of five runs, and single runs vary by about 10%. WSL2 on the
 same machine reaches similar numbers. The threads stay awake for a batch of up to 100 time steps, so
