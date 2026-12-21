@@ -8,7 +8,7 @@
 
 ## 目錄
 
-- [系統架構（6 + 1 Crates）](#系統架構6--1-crates)
+- [系統架構（7 + 1 Crates）](#系統架構7--1-crates)
 - [相對於原型 `P2_new.ipynb` 的核心數值與架構升級](#相對於原型-p2_newipynb-的核心數值與架構升級)
 - [快速開始（CPU Workspace 與 CLI）](#快速開始cpu-workspace-與-cli)
 - [ParaView 三維視覺化（`.vtu` / `.pvd`）](#paraview-三維視覺化vtu--pvd)
@@ -20,19 +20,20 @@
 
 ---
 
-## 系統架構（6 + 1 Crates）
+## 系統架構（7 + 1 Crates）
 
-根 Workspace 包含 6 個純 Rust CPU Crates，能直接在任何無 GPU／無 CUDA Toolkit 環境完成建置與全套測試；CUDA 後端則刻意以獨立 Workspace 隔離在 `crates/cubesphere-backend-cuda/`，透過共同的 [`ComputeBackend<T>`](crates/cubesphere-solver/src/backend.rs) Trait 與物理／時間積分核心無縫對接：
+根 Workspace 包含 7 個純 Rust CPU Crates，能直接在任何無 GPU／無 CUDA Toolkit 環境完成建置與全套測試；CUDA 後端則刻意以獨立 Workspace 隔離在 `crates/cubesphere-backend-cuda/`，透過共同的 [`ComputeBackend<T>`](crates/cubesphere-solver/src/backend.rs) Trait 與物理／時間積分核心無縫對接：
 
 ```
 cubesphere/
 ├── crates/
+│   ├── cubesphere/               # 統一入口：重新匯出以下所有函式庫、prelude、examples/solid_body.rs
 │   ├── cubesphere-core/          # FloatScalar (f64/f32)、LGL 參考元素、Equiangular/Equidistant 投影、6*K*K 多元素拓撲
 │   ├── cubesphere-equations/     # Equation / ScalarAdvection、3D 剛體旋轉風場、Nair-Lauritzen Case 4 變形流、初始場
 │   ├── cubesphere-solver/        # ComputeBackend<T> 抽象介面、NumericalFlux（upwind/central/α）、半徑解耦 CFL 步長、Carpenter-Kennedy 5-stage LSRK45
-│   ├── cubesphere-backend-cpu/   # Rayon 多核心並行後端（Split-Form 散度 + SAT 邊界懲罰）、整合驗證測試、examples/solid_body.rs
+│   ├── cubesphere-backend-cpu/   # Rayon 多核心並行後端（Split-Form 散度 + SAT 邊界懲罰，執行時偵測 AVX2 + FMA）、整合驗證測試
 │   ├── cubesphere-io/            # 完整 f64 表面積分誤差分析、離散能量診斷、VTK (.vtu/.pvd) 匯出、CSV/JSON 報表
-│   ├── cubesphere-cli/           # 命令列工具 `cubesphere`：info / run / converge / bench
+│   ├── cubesphere-cli/           # 命令列工具 `cubesphere`：info / run / converge / suite / bench
 │   └── cubesphere-backend-cuda/  # [獨立隔離 Workspace] NVIDIA/cuda-rust (cuda-oxide) SIMT GPU 後端 + gpu_parity 對拍程式
 ├── scripts/                      # Python 出圖腳本：收斂曲線、3D 網格、PVD → GIF 動畫
 ├── docs/
@@ -48,7 +49,7 @@ cubesphere/
 依賴關係採用嚴格單向分層（Dependency Inversion）：
 
 ```
-cubesphere-cli ──► cubesphere-backend-cpu / cubesphere-io ──► cubesphere-solver (ComputeBackend<T>) ──► cubesphere-equations ──► cubesphere-core
+cubesphere、cubesphere-cli ──► cubesphere-backend-cpu / cubesphere-io ──► cubesphere-solver (ComputeBackend<T>) ──► cubesphere-equations ──► cubesphere-core
                                               ▲
                                               │ （實作相同 Trait，不入侵純 CPU 建置）
 cubesphere-backend-cuda (standalone) ─────────────────┘
@@ -81,11 +82,22 @@ cubesphere-backend-cuda (standalone) ──────────────�
    - 幾何與正交基底於事前計算階段一律使用高精度 `f64`，運行時期可透過同一套介面切換 `f64` 或 `f32`，兼顧數值嚴謹性與消費級顯示卡 FP32 記憶體頻寬優勢。
 7. **Neumaier 補償時間積分累加（消除數萬步後端點時間飄移）**
    - 原本在 $10^4$–$5\times 10^4$ 步長下使用標準浮點數累加 `current_time += dt_actual`，會在終點 `T_final - current_time` 累積 $\sim 10^{-13}$ 時間飄移，使高精度譜元素解在 $\sim 2\times 10^{-12}$–$5\times 10^{-12}$ 提前觸底反彈。
-   - [`run_lsrk45_with_dt`](crates/cubesphere-solver/src/lsrk45.rs#L140) 改以 `neumaier_add` 雙精度補償求積追蹤物理時間，突破瓶頸並穩定下探至 `f64` 雙精度舍入底線（$L_2 \sim 3.39\times 10^{-14}$）。
+   - [`run_lsrk45_with_dt`](crates/cubesphere-solver/src/lsrk45.rs) 改以 `neumaier_add` 雙精度補償求積追蹤物理時間，突破瓶頸並穩定下探至 `f64` 雙精度舍入底線（$L_2 \sim 3.39\times 10^{-14}$）。
 8. **可選數值通量（α-flux 族）與離散能量診斷**
    - [`NumericalFlux`](crates/cubesphere-solver/src/flux.rs) 提供 `Upwind`（預設）、`Central` 與 `Blended(α)`，SAT 懲罰統一為 $-\tfrac12(v_n - \alpha|v_n|)(q_{\text{out}} - q_{\text{in}})/w$，CPU 與 CUDA 後端共用同一公式；所有 α 皆維持機器精度的質量守恆。
    - `cubesphere-io` 新增離散能量 $E = \int_{S^2} \phi^2\,dS$（與 SBP 質量矩陣同一組 LGL 權重），`ErrorMetrics` 增加 `energy_initial` / `energy_final` / `energy_rel_change`。
    - 驗證測試直接檢查半離散算子的能量結構：central 通量下 $ML + L^TM$ 為對角矩陣（介面耦合完全不交換能量）；upwind 額外貢獻 $-\sum|\sqrt{g}\,u_n|\,w\,[\![q]\!]^2 \le 0$，且與 α 成線性。central 通量剩下的微小能量變化來自插值風場的離散散度與 LSRK45 本身，並非介面項。
+9. **CPU 核心最佳化**
+   - 元素核心依多項式階數特化，並在執行時偵測 AVX2 + FMA；RHS 與兩個 RK 暫存器的更新合併成單趟掃描。
+   - 定常風場只投影一次；可分離的時變風場（`SeparableWind`，例如 Nair-Lauritzen）只重組預先算好的空間模態，每階段不再逐點計算三角函數。
+   - 獨立寫成的逐點參考實作測試涵蓋所有階數特化、三種風場路徑與三種通量，相對差異小於 $10^{-12}$。
+10. **錯誤處理與參考解**
+   - 不合法的設定與發散（NaN／無限大）會回傳 `SimulationError`，不再 panic 或陷入無窮迴圈；`run_lsrk45_observed` 逐格輸出，記憶體用量不隨影格數增加。
+   - `CubedSphereMesh::interpolate_to` 以譜精度在不同網格間插值；`converge --reference K,p` 因此能在沒有解析解的時刻（例如變形最大的 $T/2$）量測誤差。
+11. **保界限制器與預設時間步**
+   - `--limiter positivity`（非負）或 `initial-bounds`（不超出初始值域）在每一步之後，只處理超出邊界的元素：在維持該元素質量與上下界的限制下，取質量加權 $L_2$ 範數中最接近原解的節點值，做法依循 [Guba, Taylor & St-Cyr (2014)](https://doi.org/10.1016/j.jcp.2014.02.029) 的最佳化式限制器。
+   - 若元素平均值本身已超出邊界，該元素會變成常數，所以並非數學上絕對不超界；在標準測試中超出量小於 $10^{-8}$。解析度足夠的平滑場建議用 `positivity`，因為節點通常不在真正的峰值上，`initial-bounds` 會略微削峰。
+   - 預設 CFL 由 0.5 提高為 1.25，時間步數減為 40%。$p \ge 2$ 在測試過的所有風場、投影與通量下至少穩定到 2.5，最差的情況（$p=1$ 加 central 通量）穩定到 1.5。時間誤差以 $\text{CFL}^4$ 成長，只有追求捨入誤差等級的精度時才需要調小。
 
 ---
 
@@ -104,7 +116,7 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo build --release -p cubesphere-cli
 
 # 4. 以 library 方式使用：一圈斜角剛體旋轉並與解析解比較
-cargo run --release -p cubesphere-backend-cpu --example solid_body
+cargo run --release -p cubesphere --example solid_body
 ```
 
 ### 常用 CLI 子指令範例
@@ -116,7 +128,7 @@ cargo run --release -p cubesphere-backend-cpu --example solid_body
 # 執行經典 Solid-Body Rotation（斜角 45 度跨面板角點），並匯出 VTK 與 JSON 診斷
 ./target/release/cubesphere run \
   --k 8 --order 4 --wind solid-body --initial gaussian \
-  --alpha0-deg 45 --periods 1.0 --cfl 0.5 \
+  --alpha0-deg 45 --periods 1.0 \
   --vtk-out out/solid_final.vtu --json-out out/solid_metrics.json
 
 # 指定固定時間步長 --dt 與高斯初始場寬度 --sigma-ratio
@@ -131,18 +143,23 @@ cargo run --release -p cubesphere-backend-cpu --example solid_body
 
 # p-refinement 收斂階數測試（固定 K=1，高階多項式加密，並匯出 CSV）
 ./target/release/cubesphere converge \
-  --mode p --k 1 --orders 8,10,12,14,16,18,20,22 \
+  --mode p --k 1 --orders 8,10,12,14,16,18,20,22 --cfl 0.5 \
   --alpha0 0 --wind solid-body --initial gaussian --csv-out out/p_conv.csv
 
 # h-refinement 四階空間收斂測試（固定 p=3，理論階數 O(h^4)）
 ./target/release/cubesphere converge \
-  --mode h --ks 2,4,8,16,24 --order 3 \
+  --mode h --ks 2,4,8,16,24 --order 3 --cfl 0.5 \
   --alpha0-deg 45 --wind solid-body --initial gaussian
 
 # h-refinement 收斂階數測試（固定 p=5，Deformational Case 4 空間加密）
 ./target/release/cubesphere converge \
-  --mode h --ks 4,8,12 --order 5 \
+  --mode h --ks 4,8,12 --order 5 --cfl 0.5 \
   --wind deformational --initial twin-gaussian
+
+# 在變形最大的 T/2（沒有解析解）與更細網格的參考解比較
+./target/release/cubesphere converge \
+  --mode h --ks 4,8,16 --order 4 --wind deformational \
+  --periods 0.5 --reference 24,7
 
 # 時間步長 dt-refinement 收斂階數測試（LSRK45 4 階時間收斂 O(dt^4)）
 ./target/release/cubesphere converge \
@@ -152,6 +169,14 @@ cargo run --release -p cubesphere-backend-cpu --example solid_body
 # CPU Rayon 多執行緒吞吐量基準測試（f64 vs f32）
 ./target/release/cubesphere bench --k 16 --order 4 --steps 200 --precision f64
 ./target/release/cubesphere bench --k 16 --order 4 --steps 200 --precision f32
+
+# 讓不連續的示蹤物維持在初始值域內
+./target/release/cubesphere run \
+  --k 15 --order 4 --wind deformational --initial slotted-cylinders \
+  --limiter initial-bounds
+
+# 標準傳輸測試套件（Lauritzen et al. 2012），解析度 3°、1.5°、0.75°
+./target/release/cubesphere suite --ks 5,10,20 --order 6
 
 # 比較數值通量：--flux upwind（預設）| central | 0~1 之間的 α（混合通量）
 # --frames 會額外印出能量時間序列，並寫入 JSON 的 energy_history
@@ -170,7 +195,7 @@ cargo run --release -p cubesphere-backend-cpu --example solid_body
 
 `cubesphere-io` 將每個 $(p+1)\times(p+1)$ 譜元素細分為 $p\times p$ 個 `VTK_QUAD` 網格單元，無須外部相依函式庫即可直接呈現高階曲面與局部誤差分佈：
 
-- **時間序列動畫**：使用 `--pvd-dir <dir> --frames <N>` 會產生 `<dir>/frame.pvd` 與 `frame_0000.vtu ...`。在 **ParaView** 開啟 `frame.pvd` 並按 Play，即可直接觀察標量場 $\phi$ 跨越多個面板與極區的演化過程。
+- **時間序列動畫**：使用 `--pvd-dir <dir> --frames <N>` 會產生 `<dir>/frame.pvd` 與 `frame_0000.vtu ...`（初始場加上 N 個等間隔影格）。檔案為原始二進位 VTU，模擬進行中即可開啟。在 **ParaView** 開啟 `frame.pvd` 並按 Play，即可直接觀察標量場 $\phi$ 跨越多個面板與極區的演化過程。
 - **單步完整誤差診斷**：使用 `--vtk-out <file.vtu>` 會寫入以下 PointData 欄位：
   - `phi`：終點時刻數值解
   - `initial`：初始場 $\phi(0)$
@@ -212,7 +237,7 @@ python scripts/pvd_to_gif.py out/deform_anim/frame.pvd -o docs/images/deformatio
 
 ## 實測收斂性與效能基準數據（CPU `--release`）
 
-以下所有數據皆於標準無 GPU 雲端環境實測取得（硬體規格：**Intel Xeon Platinum 8481C，2 vCPUs**，`cargo build --release`）：
+以下收斂數據於無 GPU 雲端環境取得（**Intel Xeon Platinum 8481C，2 vCPUs**，`cargo build --release`）。誤差在任何機器上都能重現到捨入誤差；「耗時」欄是 CPU 核心最佳化之前的紀錄，目前版本快得多，見第 6 節。第 1、2、5、7 節的表格使用 CFL 0.5：
 
 ### 1. 單面板譜收斂（$p$-refinement，$K=1, \alpha_0=0$, `gaussian`, `Equiangular`, $\text{CFL}=0.5$）
 
@@ -290,14 +315,18 @@ python scripts/pvd_to_gif.py out/deform_anim/frame.pvd -o docs/images/deformatio
 | 8 | 5 | 13824 | 6811 | `2.1385e-2` | 3.05 | `3.1300e-2` | 2.69 | `3.836e-15` | 22.051 |
 | 12 | 5 | 31104 | 10216 | `2.4182e-3` | 5.38 | `5.1246e-3` | 4.46 | `2.375e-15` | 75.321 |
 
-### 6. CPU Rayon 吞吐量基準（`cubesphere bench`, 200 steps = 1000 LSRK45 階段）
+### 6. CPU 吞吐量基準（`cubesphere bench --steps 1000`，AMD Ryzen 9 9900X，12 核 24 執行緒）
 
-| 網格設定 | Total DOFs | 精度 | 200 步耗時 (s) | 單步時間 (ms/step) | 吞吐量 (`MDOF-stages/s`) |
-| --- | --- | --- | --- | --- | --- |
-| `K=8, p=4` | 9,600 | `f64` | 0.2340 | 1.170 | **41.03** |
-| `K=8, p=4` | 9,600 | `f32` | 0.2062 | 1.031 | **46.57** |
-| `K=16, p=4` | 38,400 | `f64` | 0.6149 | 3.074 | **62.45** |
-| `K=16, p=4` | 38,400 | `f32` | 0.6088 | 3.044 | **63.07** |
+單位為 `MDOF-stages/s`（每秒百萬個節點更新），「最佳化前」是同一台機器上的舊核心：
+
+| 網格設定 | Total DOFs | 剛體旋轉 `f64` | 最佳化前 | 剛體旋轉 `f32` | 變形流 `f64` | 最佳化前 | 單執行緒 `f64` |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| `K=8, p=4` | 9,600 | **452** | 96 | 479 | **425** | 82 | 175 |
+| `K=16, p=4` | 38,400 | **805** | 219 | 854 | **666** | 147 | 187 |
+| `K=16, p=8` | 124,416 | **1384** | 360 | 1675 | **1178** | 207 | 287 |
+| `K=32, p=7` | 393,216 | **1864** | 486 | 2324 | **1396** | 242 | 288 |
+
+最佳化後的數值為五次執行的中位數，單次執行約有 10% 的波動。若網格小到無法讓每個執行緒都分到工作（24 執行緒、$p=4$ 時約 5,000 個節點），就直接以單一執行緒執行，因為喚醒執行緒池的成本高於收益。
 
 ### 7. 數值通量與離散能量（$K=4, p=3, \alpha_0=\pi/4$, Solid-Body 1 圈, $\text{CFL}=0.5$）
 
@@ -313,6 +342,19 @@ python scripts/pvd_to_gif.py out/deform_anim/frame.pvd -o docs/images/deformatio
 
 upwind 以耗散換取較小的誤差；central 幾乎不耗散能量，但色散誤差較大（`cosine` 只有 $C^1$ 連續，差異更明顯）。
 
+### 8. 標準傳輸測試套件（Lauritzen et al. 2012）
+
+`cubesphere suite` 執行 [Lauritzen et al. (2012)](https://doi.org/10.5194/gmd-5-887-2012) 的全部實驗：收斂階數、「最小」解析度、細絲保存、開槽圓柱、相關示蹤物的混合，以及散度風場。下表為平均節點間距 1.5°（預設 CFL、upwind）的結果，與該論文列出的三階有限體積法 CSLAM 數值對照：
+
+| 實驗 | $p=3, K=20$ | $p=6, K=10$ | CSLAM |
+| --- | --- | --- | --- |
+| Gaussian hills，$L_2$ | 1.4e-2 | 1.3e-3 | 論文只有圖 |
+| 開槽圓柱，$L_2$ / $L_\infty$ | 0.30 / 0.83 | 0.24 / 0.75 | 0.24 / 0.79 |
+| 開槽圓柱加限制器，$L_2$ / $L_\infty$ | 0.31 / 0.83 | 0.28 / 0.78 | 0.26 / 0.80 |
+| 散度風場 cosine bells，$L_2$ / $L_\infty$ | 1.4e-2 / 2.5e-2 | 5.8e-3 / 1.4e-2 | 1.90e-2 / 3.22e-2 |
+
+$p=6$ 時 cosine bells 在間距 1.79° 即達到該套件的誤差門檻 0.033（使用 `initial-bounds` 時為 1.53°）。限制器把示蹤物混合中的「超界」部分由 9e-4 降到 1e-12 以下。
+
 ---
 
 ## GPU 加速後端（`cuda-oxide` / RTX 5070 Ti 原生 Windows & WSL2）
@@ -324,7 +366,7 @@ upwind 以耗散換取較小的誤差；central 幾乎不耗散能量，但色�
 - **快取預編譯啟動檢查（`PreparedLaunch`）與零動態 Host-Device 拷貝**：初始化時即把所有幾何指標、微分矩陣、鄰接表上傳並完成驅動合約準備，LSRK45 時間積分迴圈全程常駐 VRAM。
 - **完整雙平台對拍程式**：[`gpu_parity.rs`](crates/cubesphere-backend-cuda/src/bin/gpu_parity.rs) 會自動驗證 Solid-Body (`f64` $< 10^{-13}$)、Nair-Lauritzen Case 4 (`f64` $< 10^{-12}$)、central / α=0.5 混合通量對拍、`f32` 對拍及高解析度 (`K=16/32`) 相對於 CPU Rayon 的實際加速比。
 
-> **執行環境說明**：純 Rust CPU Workspace（6 個 Crates）已於本機／雲端完成完整驗證；`crates/cubesphere-backend-cuda` 需要實體 NVIDIA GPU、驅動程式與 CUDA Toolkit / `libclang` / `rust 1.99.1`，已在原生 Windows 11 + RTX 5070 Ti（driver 621.01、CUDA 12.9、`cargo-oxide 0.4.0`、`sm_120a`）以 `gpu_parity` 全數通過（f64 GPU 與 CPU 差異約 $10^{-15}$）。`cargo-oxide 0.4.0` 的 `build` / `run` 不再接受 `--release`，預設即為 release profile。上游 `NVIDIA/cuda-rust` 現已正式支援 **原生 Windows 11 (`x86_64-pc-windows-msvc`)** 與 **WSL2 Ubuntu 24.04**：
+> **執行環境說明**：純 Rust CPU Workspace（7 個 Crates）已於本機／雲端完成完整驗證；`crates/cubesphere-backend-cuda` 需要實體 NVIDIA GPU、驅動程式與 CUDA Toolkit / `libclang` / `rust 1.99.1`，已在原生 Windows 11 + RTX 5070 Ti（driver 621.01、CUDA 12.9、`cargo-oxide 0.4.0`、`sm_120a`）以 `gpu_parity` 全數通過（含限制器在內，f64 GPU 與 CPU 差異約 $10^{-14}$，$K=32$ 執行 7,000 步限制器後約 $10^{-13}$）。`cargo-oxide 0.4.0` 的 `build` / `run` 不再接受 `--release`，預設即為 release profile。上游 `NVIDIA/cuda-rust` 現已正式支援 **原生 Windows 11 (`x86_64-pc-windows-msvc`)** 與 **WSL2 Ubuntu 24.04**：
 
 - **原生 Windows 11 + RTX 5070 Ti 完整安裝與驗證手冊**：[`docs/WINDOWS_CUDA_OXIDE.md`](docs/WINDOWS_CUDA_OXIDE.md)
 - **WSL2 Ubuntu 24.04 替代方案手冊**：[`docs/WSL2_CUDA_OXIDE.md`](docs/WSL2_CUDA_OXIDE.md)

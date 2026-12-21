@@ -157,6 +157,28 @@ pub fn lgl_differentiation_matrix(nodes: &[f64]) -> Vec<f64> {
     d
 }
 
+/// Values `L_j(x)` of all Lagrange basis polynomials on LGL `nodes` at one point `x`.
+///
+/// Uses the barycentric formula with the closed-form LGL weights `1 / P_p(xi_j)` (up to a common
+/// factor); at a node it returns the exact unit vector.
+/// # Panics
+/// Panics if `nodes` is empty.
+pub fn lagrange_basis(nodes: &[f64], x: f64) -> Vec<f64> {
+    if let Some(hit) = nodes.iter().position(|&xi| xi == x) {
+        let mut values = vec![0.0; nodes.len()];
+        values[hit] = 1.0;
+        return values;
+    }
+    let order = nodes.len() - 1;
+    let mut values: Vec<f64> = nodes
+        .iter()
+        .map(|&xi| 1.0 / (legendre_poly_and_deriv(order, xi).0 * (x - xi)))
+        .collect();
+    let sum: f64 = values.iter().sum();
+    values.iter_mut().for_each(|v| *v /= sum);
+    values
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -231,6 +253,23 @@ mod tests {
                     assert!(
                         (sbp_ij - expected).abs() < 1e-13,
                         "SBP mismatch at ({i},{j}) for order {order}: got {sbp_ij}, expected {expected}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_lagrange_basis_reproduces_polynomials() {
+        for order in [1, 4, 9, 16] {
+            let (nodes, _) = lgl_nodes_and_weights(order);
+            for x in [-1.0, -0.83, 0.0, 0.31, 0.999, 1.0] {
+                let basis = lagrange_basis(&nodes, x);
+                for deg in 0..=order as i32 {
+                    let value: f64 = basis.iter().zip(&nodes).map(|(b, n)| b * n.powi(deg)).sum();
+                    assert!(
+                        (value - x.powi(deg)).abs() < 1e-13,
+                        "p={order} x={x} deg={deg}"
                     );
                 }
             }

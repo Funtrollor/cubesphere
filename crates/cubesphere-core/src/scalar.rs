@@ -60,6 +60,12 @@ pub trait FloatScalar:
     fn exp(self) -> Self;
     /// Raises `self` to the floating-point power `n`.
     fn powf(self, n: Self) -> Self;
+    /// `self * a + b`. The `f32` / `f64` implementations round once (fused); without hardware FMA
+    /// that falls back to a slow software routine, so guard hot loops with a feature check.
+    #[inline]
+    fn mul_add(self, a: Self, b: Self) -> Self {
+        self * a + b
+    }
     /// Smaller operand, returning the non-NaN operand if only one is NaN.
     fn min(self, other: Self) -> Self;
     /// Larger operand, returning the non-NaN operand if only one is NaN.
@@ -124,6 +130,10 @@ impl FloatScalar for f64 {
     #[inline]
     fn powf(self, n: Self) -> Self {
         f64::powf(self, n)
+    }
+    #[inline]
+    fn mul_add(self, a: Self, b: Self) -> Self {
+        f64::mul_add(self, a, b)
     }
     #[inline]
     fn min(self, other: Self) -> Self {
@@ -193,6 +203,10 @@ impl FloatScalar for f32 {
     #[inline]
     fn powf(self, n: Self) -> Self {
         f32::powf(self, n)
+    }
+    #[inline]
+    fn mul_add(self, a: Self, b: Self) -> Self {
+        f32::mul_add(self, a, b)
     }
     #[inline]
     fn min(self, other: Self) -> Self {

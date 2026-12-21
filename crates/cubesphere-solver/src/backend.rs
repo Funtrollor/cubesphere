@@ -3,6 +3,8 @@ use std::error::Error;
 
 use cubesphere_core::{CubedSphereMesh, FloatScalar};
 
+use crate::limiter::limit_element;
+
 /// Hardware-agnostic compute and memory backend trait.
 ///
 /// Both the pure-Rust Rayon CPU backend (`cubesphere-backend-cpu`) and the NVIDIA `cuda-oxide`
@@ -31,6 +33,27 @@ pub trait ComputeBackend<T: FloatScalar> {
     /// # Errors
     /// Returns the implementation's backend-to-host transfer error.
     fn download(&self, buf: &Self::Buffer) -> Result<Vec<T>, Self::Error>;
+
+    /// Whether every scalar in `buf` is finite. The default downloads the buffer.
+    /// # Errors
+    /// Returns the implementation's transfer or computation error.
+    fn is_finite(&self, buf: &Self::Buffer) -> Result<bool, Self::Error> {
+        Ok(self.download(buf)?.iter().all(|v| v.to_f64().is_finite()))
+    }
+
+    /// Applies [`limit_element`] with bounds `(lo, hi)` to every element of `u`.
+    /// The default round-trips through host memory.
+    /// # Errors
+    /// Returns the implementation's transfer or computation error.
+    fn limit(&self, u: &mut Self::Buffer, bounds: (f64, f64)) -> Result<(), Self::Error> {
+        let mut host = self.download(u)?;
+        let mesh = self.mesh();
+        for (elem, values) in host.chunks_exact_mut(mesh.n_nodes_elem).enumerate() {
+            limit_element(mesh, elem, values, bounds);
+        }
+        *u = self.upload(&host)?;
+        Ok(())
+    }
 
     /// Evaluates full semi-discrete RHS:
     /// `rhs = -VolumeSplitDivergence(state, t) + SAT_BoundaryPenalty(state, t)`.
@@ -62,6 +85,8 @@ pub trait ComputeBackend<T: FloatScalar> {
 
     /// Executes an entire 5-stage LSRK45 step `[t, t + dt]` directly on backend memory.
     /// Evaluates the RHS at `t + RK45_C[stage] * dt`, converting coefficients and `dt` to `T`.
+    /// `du` and `rhs` are working storage of `u`'s length; their contents afterwards are unspecified,
+    /// so implementations may fuse or reorder the RHS and update sweeps.
     /// # Errors
     /// Propagates the first RHS evaluation or stage-update error.
     fn lsrk45_step(

@@ -1,11 +1,14 @@
 //! Five-stage fourth-order low-storage Runge-Kutta integration and angular CFL estimates.
-use std::time::Instant;
+use std::error::Error;
+use std::fmt;
+use std::time::{Duration, Instant};
 
 use cubesphere_core::{CubedSphereMesh, FloatScalar};
 use cubesphere_equations::{Equation, ScalarAdvection};
 use serde::{Deserialize, Serialize};
 
 use crate::backend::ComputeBackend;
+use crate::limiter::Limiter;
 
 /// Carpenter & Kennedy (1994) 5-stage, 4th-order Low-Storage Runge-Kutta (2N-storage) coefficients.
 /// Residual multipliers `du = A[stage] * du + dt * rhs`, in stage order 0 through 4.
@@ -37,27 +40,38 @@ pub const RK45_C: [f64; 5] = [
     2802321613138.0 / 2924317926251.0,
 ];
 
+/// Default CFL factor. In solid-body, deformational and divergent winds with either projection,
+/// orders `p >= 2` were stable up to at least 2.5, and the worst case (`p = 1` with the central
+/// flux) up to 1.5. Time-stepping errors grow like `cfl^4` and only matter when they reach the
+/// spatial error, so lower the factor for runs that aim at round-off accuracy.
+pub const DEFAULT_CFL: f64 = 1.25;
+
 /// Time integration configuration.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
 pub struct SimulationConfig {
-    /// CFL safety number (typically `0.3`..`0.8`; default `0.5`).
+    /// CFL factor of [`compute_cfl_dt`]; [`DEFAULT_CFL`] by default.
     pub cfl: f64,
     /// Number of characteristic periods to simulate when `t_final` is `None`.
     pub periods: f64,
     /// Optional final physical time, using the same time unit as the equation's wind.
     pub t_final: Option<f64>,
-    /// Target intermediate-frame count, used to choose a step stride rather than an exact count.
-    /// Positive values also save initial and final frames; zero leaves `snapshots` empty.
+    /// Number `N` of output intervals. `N > 0` records `N + 1` frames: the initial state, the first
+    /// step at or after each multiple of `t_final / N`, and the final state. Runs with fewer than
+    /// `N` steps record every step; zero disables output.
     pub save_frames: usize,
+    /// Limiter applied after every step; [`Limiter::None`] by default.
+    #[serde(default)]
+    pub limiter: Limiter,
 }
 
 impl Default for SimulationConfig {
     fn default() -> Self {
         Self {
-            cfl: 0.5,
+            cfl: DEFAULT_CFL,
             periods: 1.0,
             t_final: None,
             save_frames: 0,
+            limiter: Limiter::None,
         }
     }
 }
@@ -73,6 +87,56 @@ pub struct Snapshot<T: FloatScalar> {
     pub phi: Vec<T>,
 }
 
+/// Reasons a simulation can stop without a usable result.
+#[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
+pub enum SimulationError<E> {
+    /// A setting is outside its valid range; the message names it.
+    InvalidConfig(String),
+    /// The solution became NaN or infinite, usually because the time step is unstable.
+    /// Reported at the first check that sees it, which may be up to
+    /// [`DIVERGENCE_CHECK_INTERVAL`] steps after the first bad value.
+    Diverged {
+        /// Completed steps at detection.
+        step: usize,
+        /// Physical time at detection.
+        time: f64,
+    },
+    /// The compute backend failed.
+    Backend(E),
+}
+
+impl<E> From<E> for SimulationError<E> {
+    fn from(err: E) -> Self {
+        Self::Backend(err)
+    }
+}
+
+impl<E: fmt::Display> fmt::Display for SimulationError<E> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InvalidConfig(msg) => write!(f, "invalid simulation config: {msg}"),
+            Self::Diverged { step, time } => write!(
+                f,
+                "solution is no longer finite at step {step} (t = {time:.6e}); try a smaller CFL number or time step"
+            ),
+            Self::Backend(err) => write!(f, "compute backend failed: {err}"),
+        }
+    }
+}
+
+impl<E: Error + 'static> Error for SimulationError<E> {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::Backend(err) => Some(err),
+            _ => None,
+        }
+    }
+}
+
+/// The driver checks the solution for NaN and infinity every this many steps and at the end.
+pub const DIVERGENCE_CHECK_INTERVAL: usize = 100;
+
 /// Result returned by running a simulation through LSRK45.
 #[derive(Debug, Clone)]
 pub struct SimulationOutput<T: FloatScalar> {
@@ -83,7 +147,7 @@ pub struct SimulationOutput<T: FloatScalar> {
     pub steps: usize,
     /// Reached physical time from compensated accumulation, in the wind model's time unit.
     pub t_final: f64,
-    /// Wall-clock seconds for stepping, snapshot downloads, and the final download.
+    /// Wall-clock seconds for stepping and buffer downloads, excluding time spent in an observer.
     pub elapsed_secs: f64,
     /// Sampled maximum `|u^alpha| + |u^beta|` in radians per time unit; zero for zero duration.
     pub max_contra_speed: f64,
@@ -157,35 +221,52 @@ fn neumaier_add(sum: &mut f64, comp: &mut f64, delta: f64) {
     *sum = next;
 }
 
-/// Executes a full scalar transport simulation using 5-stage LSRK45 on the given [`ComputeBackend`],
-/// optionally overriding the CFL step size with an explicit `fixed_dt`.
-/// Initializes from `equation`; the backend must evaluate the matching advection RHS.
-/// Time starts at zero, uses the wind model's units, and shortens the last step to the target.
-/// # Panics
-/// Panics if the derived final time is negative or NaN, or `fixed_dt` is not finite and positive.
+/// Checks the settings shared by all drivers and returns the final time.
+fn validated_t_final<E>(
+    config: &SimulationConfig,
+    fixed_dt: Option<f64>,
+    period: f64,
+) -> Result<f64, SimulationError<E>> {
+    let t_final = config.t_final.unwrap_or(config.periods * period);
+    if !(t_final.is_finite() && t_final >= 0.0) {
+        return Err(SimulationError::InvalidConfig(format!(
+            "final time must be finite and non-negative, got {t_final}"
+        )));
+    }
+    let (name, value) = match fixed_dt {
+        Some(dt) => ("time step", dt),
+        None => ("CFL number", config.cfl),
+    };
+    if !(value.is_finite() && value > 0.0) {
+        return Err(SimulationError::InvalidConfig(format!(
+            "{name} must be finite and positive, got {value}"
+        )));
+    }
+    Ok(t_final)
+}
+
+/// Integrates `equation` with LSRK45 and hands each output frame to `observer` as it is produced,
+/// so long time series need not fit in memory.
+///
+/// Frames follow [`SimulationConfig::save_frames`]; the returned `snapshots` is empty.
+/// `fixed_dt` overrides the CFL-based step. Time starts at zero, uses the wind model's units, and
+/// the last step is shortened to hit the target. The backend must evaluate the RHS of `equation`.
 /// # Errors
-/// Propagates backend allocation, upload, time-step, and download errors.
-pub fn run_lsrk45_with_dt<T, B>(
+/// Returns [`SimulationError`] for invalid settings, a non-finite solution, or a backend failure.
+pub fn run_lsrk45_observed<T, B>(
     backend: &B,
     equation: &ScalarAdvection,
     config: &SimulationConfig,
     fixed_dt: Option<f64>,
-) -> Result<SimulationOutput<T>, B::Error>
+    mut observer: impl FnMut(Snapshot<T>),
+) -> Result<SimulationOutput<T>, SimulationError<B::Error>>
 where
     T: FloatScalar,
     B: ComputeBackend<T>,
 {
     let mesh = backend.mesh();
-    let t_final = config.t_final.unwrap_or_else(|| {
-        config.periods * equation.wind().characteristic_period(mesh.config.radius)
-    });
-    assert!(t_final >= 0.0, "t_final must be non-negative");
-    if let Some(dt) = fixed_dt {
-        assert!(
-            dt.is_finite() && dt > 0.0,
-            "fixed_dt must be positive and finite"
-        );
-    }
+    let period = equation.wind().characteristic_period(mesh.config.radius);
+    let t_final = validated_t_final(config, fixed_dt, period)?;
 
     let initial = equation.evaluate_initial(mesh);
     if t_final == 0.0 {
@@ -206,18 +287,15 @@ where
         .unwrap_or_else(|| compute_cfl_dt(mesh, max_contra_speed, config.cfl, t_final))
         .min(t_final);
 
+    let bounds = config.limiter.bounds(&initial);
     let mut u = backend.upload(&initial)?;
     let mut du = backend.allocate_zeros(mesh.total_nodes)?;
     let mut rhs = backend.allocate_zeros(mesh.total_nodes)?;
 
-    let estimated_steps = (t_final / step_dt).ceil().max(1.0) as usize;
-    let frame_stride = estimated_steps
-        .checked_div(config.save_frames)
-        .map_or(usize::MAX, |s| s.max(1));
-
-    let mut snapshots = Vec::new();
+    let frame_interval = t_final / config.save_frames as f64;
+    let mut next_frame = 1usize;
     if config.save_frames > 0 {
-        snapshots.push(Snapshot {
+        observer(Snapshot {
             step: 0,
             time: 0.0,
             phi: initial.clone(),
@@ -225,7 +303,8 @@ where
     }
 
     let start = Instant::now();
-    let tol = 1e-12 * t_final.max(1.0);
+    let mut observer_time = Duration::ZERO;
+    let tol = 1e-12 * t_final;
     let mut t_sum = 0.0_f64;
     let mut t_comp = 0.0_f64;
     let mut step = 0usize;
@@ -239,28 +318,42 @@ where
         };
 
         backend.lsrk45_step(&mut u, &mut du, &mut rhs, current_time, dt_actual)?;
+        if let Some(bounds) = bounds {
+            backend.limit(&mut u, bounds)?;
+        }
         neumaier_add(&mut t_sum, &mut t_comp, dt_actual);
         step += 1;
 
-        let exact_time = t_sum + t_comp;
-        if config.save_frames > 0
-            && step.is_multiple_of(frame_stride)
-            && exact_time < t_final - 1e-12
+        let time = t_sum + t_comp;
+        if step.is_multiple_of(DIVERGENCE_CHECK_INTERVAL) && !backend.is_finite(&u)? {
+            return Err(SimulationError::Diverged { step, time });
+        }
+        if next_frame < config.save_frames
+            && time < t_final - tol
+            && time >= next_frame as f64 * frame_interval - tol
         {
-            snapshots.push(Snapshot {
-                step,
-                time: exact_time,
-                phi: backend.download(&u)?,
-            });
+            let phi = backend.download(&u)?;
+            let observer_start = Instant::now();
+            observer(Snapshot { step, time, phi });
+            observer_time += observer_start.elapsed();
+            while next_frame as f64 * frame_interval - tol <= time {
+                next_frame += 1;
+            }
         }
     }
 
     let final_state = backend.download(&u)?;
-    let elapsed_secs = start.elapsed().as_secs_f64();
+    let elapsed_secs = (start.elapsed() - observer_time).as_secs_f64();
     let final_time = t_sum + t_comp;
+    if !final_state.iter().all(|v| v.to_f64().is_finite()) {
+        return Err(SimulationError::Diverged {
+            step,
+            time: final_time,
+        });
+    }
 
     if config.save_frames > 0 {
-        snapshots.push(Snapshot {
+        observer(Snapshot {
             step,
             time: final_time,
             phi: final_state.clone(),
@@ -275,21 +368,39 @@ where
         max_contra_speed,
         initial,
         final_state,
-        snapshots,
+        snapshots: Vec::new(),
     })
 }
 
-/// Executes a full scalar transport simulation using 5-stage LSRK45 on the given [`ComputeBackend`].
-/// Uses [`run_lsrk45_with_dt`] with a CFL-selected step; backend and equation must describe the same RHS.
-/// # Panics
-/// Panics if the derived final time is negative or NaN.
+/// [`run_lsrk45_observed`] with every frame collected into [`SimulationOutput::snapshots`].
 /// # Errors
-/// Propagates backend allocation, upload, time-step, and download errors.
+/// Same as [`run_lsrk45_observed`].
+pub fn run_lsrk45_with_dt<T, B>(
+    backend: &B,
+    equation: &ScalarAdvection,
+    config: &SimulationConfig,
+    fixed_dt: Option<f64>,
+) -> Result<SimulationOutput<T>, SimulationError<B::Error>>
+where
+    T: FloatScalar,
+    B: ComputeBackend<T>,
+{
+    let mut snapshots = Vec::new();
+    let mut output = run_lsrk45_observed(backend, equation, config, fixed_dt, |frame| {
+        snapshots.push(frame);
+    })?;
+    output.snapshots = snapshots;
+    Ok(output)
+}
+
+/// [`run_lsrk45_with_dt`] with a CFL-selected time step.
+/// # Errors
+/// Same as [`run_lsrk45_observed`].
 pub fn run_lsrk45_simulation<T, B>(
     backend: &B,
     equation: &ScalarAdvection,
     config: &SimulationConfig,
-) -> Result<SimulationOutput<T>, B::Error>
+) -> Result<SimulationOutput<T>, SimulationError<B::Error>>
 where
     T: FloatScalar,
     B: ComputeBackend<T>,
@@ -390,6 +501,160 @@ mod tests {
                 "step_dt={step_dt}: final step perturbed by {:.3e}",
                 (last_dt - step_dt).abs()
             );
+        }
+    }
+
+    /// Minimal backend for `d(phi)/dt = lambda phi`, to exercise the driver alone.
+    struct Growth {
+        mesh: CubedSphereMesh<f64>,
+        lambda: f64,
+    }
+
+    impl ComputeBackend<f64> for Growth {
+        type Buffer = Vec<f64>;
+        type Error = std::convert::Infallible;
+
+        fn name(&self) -> &'static str {
+            "growth"
+        }
+        fn mesh(&self) -> &CubedSphereMesh<f64> {
+            &self.mesh
+        }
+        fn allocate_zeros(&self, len: usize) -> Result<Vec<f64>, Self::Error> {
+            Ok(vec![0.0; len])
+        }
+        fn upload(&self, data: &[f64]) -> Result<Vec<f64>, Self::Error> {
+            Ok(data.to_vec())
+        }
+        fn download(&self, buf: &Vec<f64>) -> Result<Vec<f64>, Self::Error> {
+            Ok(buf.clone())
+        }
+        fn compute_advection_rhs(
+            &self,
+            state: &Vec<f64>,
+            rhs: &mut Vec<f64>,
+            _t: f64,
+        ) -> Result<(), Self::Error> {
+            for (r, s) in rhs.iter_mut().zip(state) {
+                *r = self.lambda * s;
+            }
+            Ok(())
+        }
+        fn lsrk_stage_update(
+            &self,
+            u: &mut Vec<f64>,
+            du: &mut Vec<f64>,
+            rhs: &Vec<f64>,
+            rk_a: f64,
+            rk_b: f64,
+            dt: f64,
+        ) -> Result<(), Self::Error> {
+            for ((u, du), r) in u.iter_mut().zip(du).zip(rhs) {
+                *du = rk_a * *du + dt * r;
+                *u += rk_b * *du;
+            }
+            Ok(())
+        }
+    }
+
+    fn growth(lambda: f64) -> (Growth, ScalarAdvection) {
+        let mesh = CubedSphereMesh::<f64>::from_config(MeshConfig {
+            num_elem_per_face: 1,
+            poly_order: 1,
+            ..MeshConfig::default()
+        });
+        let eq = ScalarAdvection::solid_body(
+            SolidBodyRotation::default(),
+            Arc::new(GaussianBell::default()),
+        );
+        (Growth { mesh, lambda }, eq)
+    }
+
+    #[test]
+    fn test_default_backend_limit_matches_element_limiter() {
+        let (backend, _) = growth(1.0);
+        let nn = backend.mesh.n_nodes_elem;
+        let field: Vec<f64> = (0..backend.mesh.total_nodes)
+            .map(|k| 0.4 + (k as f64).sin())
+            .collect();
+        let bounds = (0.0, 1.0);
+        let mut expected = field.clone();
+        for (elem, values) in expected.chunks_exact_mut(nn).enumerate() {
+            crate::limiter::limit_element(&backend.mesh, elem, values, bounds);
+        }
+        let mut limited = field.clone();
+        backend.limit(&mut limited, bounds).unwrap();
+        assert_ne!(limited, field);
+        assert_eq!(limited, expected);
+    }
+
+    #[test]
+    fn test_invalid_settings_are_reported() {
+        let (backend, eq) = growth(0.0);
+        let base = SimulationConfig::default();
+        let bad_configs = [
+            SimulationConfig { cfl: 0.0, ..base },
+            SimulationConfig { cfl: -0.5, ..base },
+            SimulationConfig {
+                cfl: f64::NAN,
+                ..base
+            },
+            SimulationConfig {
+                periods: -1.0,
+                ..base
+            },
+            SimulationConfig {
+                t_final: Some(f64::INFINITY),
+                ..base
+            },
+        ];
+        for config in &bad_configs {
+            let err = run_lsrk45_simulation(&backend, &eq, config).unwrap_err();
+            assert!(
+                matches!(err, SimulationError::InvalidConfig(_)),
+                "{config:?}"
+            );
+        }
+        for dt in [0.0, -1e-3, f64::NAN] {
+            let err = run_lsrk45_with_dt(&backend, &eq, &base, Some(dt)).unwrap_err();
+            assert!(matches!(err, SimulationError::InvalidConfig(_)), "dt={dt}");
+        }
+    }
+
+    #[test]
+    fn test_blow_up_stops_early() {
+        let (backend, eq) = growth(1e6);
+        let err = run_lsrk45_with_dt(&backend, &eq, &SimulationConfig::default(), Some(1e-4));
+        let Err(SimulationError::Diverged { step, .. }) = err else {
+            panic!("expected divergence, got {err:?}");
+        };
+        assert_eq!(step, DIVERGENCE_CHECK_INTERVAL);
+    }
+
+    #[test]
+    fn test_frame_schedule_and_time_scale_independence() {
+        let (backend, eq) = growth(0.0);
+        // The absolute size of the time unit must not matter, including very short runs.
+        for t_final in [1.0, 1e-14, 1e9] {
+            for (steps, frames, expected) in [(100, 7, 8), (10, 10, 11), (4, 10, 5), (50, 0, 0)] {
+                let config = SimulationConfig {
+                    t_final: Some(t_final),
+                    save_frames: frames,
+                    ..SimulationConfig::default()
+                };
+                let dt = t_final / steps as f64;
+                let out = run_lsrk45_with_dt(&backend, &eq, &config, Some(dt)).unwrap();
+                let label = format!("t_final={t_final:e} steps={steps} frames={frames}");
+                assert_eq!(out.steps, steps, "{label}");
+                assert_eq!(out.snapshots.len(), expected, "{label}");
+                for (k, frame) in out.snapshots.iter().enumerate() {
+                    if frames <= steps {
+                        let target = k as f64 * t_final / frames as f64;
+                        let late = frame.time - target;
+                        assert!(late > -1e-9 * t_final && late < dt, "{label} frame {k}");
+                    }
+                }
+            }
         }
     }
 }

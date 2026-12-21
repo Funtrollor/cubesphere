@@ -1,7 +1,9 @@
 //! Tensor-product spectral elements on six faces, with geometry and SBP-SAT edge neighbors.
+use std::fmt;
+
 use serde::{Deserialize, Serialize};
 
-use crate::basis::ReferenceElement;
+use crate::basis::{lagrange_basis, ReferenceElement};
 use crate::geometry::{
     dot3, CubeFace, EdgeSide, EquiangularProjection, EquidistantProjection, Projection,
     PANEL_CONNECTIVITY,
@@ -40,6 +42,36 @@ impl Default for MeshConfig {
             poly_order: 4,
             projection: ProjectionKind::Equiangular,
         }
+    }
+}
+
+/// A [`MeshConfig`] value outside its valid range.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InvalidMeshConfig(String);
+
+impl fmt::Display for InvalidMeshConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "invalid mesh config: {}", self.0)
+    }
+}
+
+impl std::error::Error for InvalidMeshConfig {}
+
+impl MeshConfig {
+    /// Checks that the radius is finite and positive, and that both resolutions are at least one.
+    /// # Errors
+    /// Returns [`InvalidMeshConfig`] naming the first offending field.
+    pub fn validate(&self) -> Result<(), InvalidMeshConfig> {
+        let msg = if !(self.radius.is_finite() && self.radius > 0.0) {
+            format!("radius must be finite and positive, got {}", self.radius)
+        } else if self.num_elem_per_face == 0 {
+            "num_elem_per_face must be at least 1".into()
+        } else if self.poly_order == 0 {
+            "poly_order must be at least 1".into()
+        } else {
+            return Ok(());
+        };
+        Err(InvalidMeshConfig(msg))
     }
 }
 
@@ -135,7 +167,7 @@ pub struct CubedSphereMesh<T: FloatScalar> {
 impl<T: FloatScalar> CubedSphereMesh<T> {
     /// Builds geometry and topology using the projection selected by `config.projection`.
     /// # Panics
-    /// Panics unless radius is positive, `num_elem_per_face >= 1`, and `poly_order >= 1`.
+    /// Panics if [`MeshConfig::validate`] fails.
     pub fn from_config(config: MeshConfig) -> Self {
         match config.projection {
             ProjectionKind::Equiangular => Self::new(config, &EquiangularProjection),
@@ -146,14 +178,11 @@ impl<T: FloatScalar> CubedSphereMesh<T> {
     /// Builds a mesh with the supplied projection, independently of `config.projection`.
     /// Geometry uses `f64` before conversion to `T`; topology uses Staircase face connections.
     /// # Panics
-    /// Panics on invalid radius, element count, or order; see [`Self::from_config`].
+    /// Panics if [`MeshConfig::validate`] fails.
     pub fn new<P: Projection>(config: MeshConfig, projection: &P) -> Self {
-        assert!(config.radius > 0.0, "sphere radius must be positive");
-        assert!(
-            config.num_elem_per_face >= 1,
-            "num_elem_per_face must be >= 1"
-        );
-        assert!(config.poly_order >= 1, "poly_order must be >= 1");
+        if let Err(err) = config.validate() {
+            panic!("{err}");
+        }
 
         let k = config.num_elem_per_face;
         let p = config.poly_order;
@@ -390,6 +419,56 @@ impl<T: FloatScalar> CubedSphereMesh<T> {
         total
     }
 
+    /// Evaluates the piecewise polynomial `field` of this mesh at the nodes of `target`.
+    ///
+    /// Element polynomials are used as they are, so the result has full spectral accuracy for
+    /// smooth fields. At points on an element edge of this mesh, where the field has two values,
+    /// the element towards larger `alpha` / `beta` is used, or the panel's last element.
+    /// # Panics
+    /// Panics unless `field.len() == total_nodes` and both meshes use the same projection.
+    pub fn interpolate_to(&self, field: &[T], target: &CubedSphereMesh<T>) -> Vec<T> {
+        assert_eq!(field.len(), self.total_nodes);
+        assert_eq!(
+            self.config.projection, target.config.projection,
+            "interpolation needs matching projections"
+        );
+        let (k, n) = (self.num_elem_per_face, self.n_nodes_1d);
+        let (k_to, n_to) = (target.num_elem_per_face, target.n_nodes_1d);
+
+        // Both directions share one table: source element and basis values per 1D target node.
+        let mut table = Vec::with_capacity(k_to * n_to);
+        for e in 0..k_to {
+            for &xi in &target.reference.nodes_f64 {
+                // Position within the panel in source elements, in [0, K].
+                let s = (e as f64 + 0.5 * (xi + 1.0)) * k as f64 / k_to as f64;
+                let src = (s as usize).min(k - 1);
+                let xi_src = (2.0 * (s - src as f64) - 1.0).clamp(-1.0, 1.0);
+                table.push((src, lagrange_basis(&self.reference.nodes_f64, xi_src)));
+            }
+        }
+
+        let mut out = Vec::with_capacity(target.total_nodes);
+        for elem in 0..target.n_elems {
+            let (face, e_alpha, e_beta) = target.elem_coords(elem);
+            for (src_beta, basis_beta) in &table[e_beta * n_to..(e_beta + 1) * n_to] {
+                for (src_alpha, basis_alpha) in &table[e_alpha * n_to..(e_alpha + 1) * n_to] {
+                    let base = Self::compute_elem_id(k, face, *src_alpha, *src_beta) * n * n;
+                    let mut value = 0.0;
+                    for (row, &b) in field[base..base + n * n].chunks_exact(n).zip(basis_beta) {
+                        let along: f64 = row
+                            .iter()
+                            .zip(basis_alpha)
+                            .map(|(v, a)| v.to_f64() * a)
+                            .sum();
+                        value += b * along;
+                    }
+                    out.push(T::from_f64(value));
+                }
+            }
+        }
+        out
+    }
+
     /// Computes total surface area via numerical quadrature (exact theory: `4 * pi * R^2`).
     pub fn surface_area(&self) -> f64 {
         let ones = vec![T::ONE; self.total_nodes];
@@ -511,6 +590,63 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    #[test]
+    fn test_interpolation_between_meshes() {
+        let mesh = |k, p, projection| {
+            CubedSphereMesh::<f64>::from_config(MeshConfig {
+                radius: 1.0,
+                num_elem_per_face: k,
+                poly_order: p,
+                projection,
+            })
+        };
+        let sample = |m: &CubedSphereMesh<f64>| -> Vec<f64> {
+            (0..m.total_nodes)
+                .map(|i| (m.xyz[0][i] + 0.4 * m.xyz[1][i] * m.xyz[2][i]).exp())
+                .collect()
+        };
+        for projection in [ProjectionKind::Equiangular, ProjectionKind::Equidistant] {
+            let source = mesh(3, 14, projection);
+            let field = sample(&source);
+            for (k, p) in [(1, 7), (2, 4), (3, 5), (3, 14), (4, 3)] {
+                let target = mesh(k, p, projection);
+                let err = source
+                    .interpolate_to(&field, &target)
+                    .iter()
+                    .zip(sample(&target))
+                    .fold(0.0_f64, |m, (a, b)| m.max((a - b).abs()));
+                assert!(err < 1e-11, "{projection:?} K={k} p={p}: {err:.3e}");
+            }
+        }
+    }
+
+    #[test]
+    fn test_config_validation() {
+        let ok = MeshConfig::default();
+        assert!(ok.validate().is_ok());
+        for bad in [
+            MeshConfig { radius: 0.0, ..ok },
+            MeshConfig {
+                radius: f64::NAN,
+                ..ok
+            },
+            MeshConfig {
+                radius: f64::INFINITY,
+                ..ok
+            },
+            MeshConfig {
+                num_elem_per_face: 0,
+                ..ok
+            },
+            MeshConfig {
+                poly_order: 0,
+                ..ok
+            },
+        ] {
+            assert!(bad.validate().is_err(), "{bad:?}");
         }
     }
 }

@@ -14,6 +14,8 @@ pub enum WindKind {
     SolidBody,
     /// Time-dependent Nair & Lauritzen (2010) Case 4 deformational flow ([`NairLauritzenFlow`]).
     Deformational,
+    /// Divergent deformational flow of the standard test suite ([`crate::DivergentFlow`]).
+    Divergent,
 }
 
 /// Optional closed-form parameter descriptor enabling GPU backends to evaluate winds
@@ -54,6 +56,14 @@ pub trait WindField: Send + Sync {
         None
     }
 
+    /// Optional exact decomposition `u(t, x) = sum_k c_k(t) U_k(x)`.
+    ///
+    /// Backends that receive one project the spatial modes once and only recombine them per
+    /// Runge-Kutta stage, instead of calling [`WindField::velocity_3d`] at every node.
+    fn separable(&self) -> Option<&dyn SeparableWind> {
+        None
+    }
+
     /// Evaluates the 3D Cartesian wind vector `[ux, uy, uz]` at time `t` and spherical location.
     fn velocity_3d(&self, t: f64, lon: f64, lat: f64, xyz: [f64; 3], radius: f64) -> [f64; 3];
 
@@ -62,6 +72,26 @@ pub trait WindField: Send + Sync {
 
     /// Characteristic flow period (e.g., time of 1 full cycle), if applicable.
     fn characteristic_period(&self, radius: f64) -> f64;
+}
+
+/// Exact separation of a time-dependent wind into steady spatial modes:
+/// `u(t, x) = sum_k c_k(t) U_k(x)`.
+///
+/// Must agree with the [`WindField::velocity_3d`] of the same type up to round-off.
+pub trait SeparableWind: Send + Sync {
+    /// Number of modes, at least one.
+    fn n_modes(&self) -> usize;
+    /// Evaluates the steady 3D Cartesian mode `U_mode` for `mode < n_modes()`.
+    fn mode_velocity_3d(
+        &self,
+        mode: usize,
+        lon: f64,
+        lat: f64,
+        xyz: [f64; 3],
+        radius: f64,
+    ) -> [f64; 3];
+    /// Writes `c_k(t)` into `out`, whose length is `n_modes()`.
+    fn mode_coefficients(&self, t: f64, out: &mut [f64]);
 }
 
 /// Williamson et al. (1992) Test Case 1: Solid Body Rotation on a Sphere.
@@ -189,6 +219,10 @@ impl WindField for NairLauritzenFlow {
         })
     }
 
+    fn separable(&self) -> Option<&dyn SeparableWind> {
+        Some(self)
+    }
+
     fn velocity_3d(&self, t: f64, lon: f64, lat: f64, _xyz: [f64; 3], radius: f64) -> [f64; 3] {
         let t_inv = 1.0 / self.period;
         let k = self.amplitude_factor * radius * t_inv;
@@ -212,6 +246,41 @@ impl WindField for NairLauritzenFlow {
 
     fn characteristic_period(&self, _radius: f64) -> f64 {
         self.period
+    }
+}
+
+/// With `theta = 2*pi*t/T`, `sin^2(lon - theta)` and `sin(2*(lon - theta))` expand into
+/// `{1, cos(2*theta), sin(2*theta)}`, leaving the background rotation plus three vortex modes.
+impl SeparableWind for NairLauritzenFlow {
+    fn n_modes(&self) -> usize {
+        4
+    }
+
+    fn mode_velocity_3d(
+        &self,
+        mode: usize,
+        lon: f64,
+        lat: f64,
+        _xyz: [f64; 3],
+        radius: f64,
+    ) -> [f64; 3] {
+        let k = self.amplitude_factor * radius / self.period;
+        let (s2, c2) = (2.0 * lon).sin_cos();
+        let half_shear = 0.5 * k * (2.0 * lat).sin();
+        let (u_lon, v_lat) = match mode {
+            0 => (2.0 * PI * radius / self.period * lat.cos(), 0.0),
+            1 => (half_shear, 0.0),
+            2 => (-half_shear * c2, k * lat.cos() * s2),
+            3 => (-half_shear * s2, -k * lat.cos() * c2),
+            _ => panic!("NairLauritzenFlow has 4 modes, got index {mode}"),
+        };
+        lon_lat_wind_to_3d(lon, lat, u_lon, v_lat)
+    }
+
+    fn mode_coefficients(&self, t: f64, out: &mut [f64]) {
+        let time_cos = (PI * t / self.period).cos();
+        let (s, c) = (4.0 * PI * t / self.period).sin_cos();
+        out.copy_from_slice(&[1.0, time_cos, time_cos * c, time_cos * s]);
     }
 }
 
@@ -274,5 +343,34 @@ mod tests {
         assert!((v_mid[0]).abs() < 1e-13);
         assert!((v_mid[1] - expected_zonal).abs() < 1e-13);
         assert!((v_mid[2]).abs() < 1e-13);
+    }
+
+    #[test]
+    fn test_nair_lauritzen_modes_sum_to_velocity() {
+        let radius = 2.0;
+        let flow = NairLauritzenFlow::default();
+        let modes = flow.separable().unwrap();
+        let mut coef = vec![0.0; modes.n_modes()];
+        for t in [0.0, 0.41, 2.5, 3.9, 5.0] {
+            modes.mode_coefficients(t, &mut coef);
+            for lat in [-1.3_f64, -0.2, 0.0, 0.8, 1.5] {
+                for lon in [-3.0_f64, -1.1, 0.0, 0.7, 2.6] {
+                    let direct = flow.velocity_3d(t, lon, lat, [0.0; 3], radius);
+                    let mut sum = [0.0; 3];
+                    for (mode, &c) in coef.iter().enumerate() {
+                        let u = modes.mode_velocity_3d(mode, lon, lat, [0.0; 3], radius);
+                        for d in 0..3 {
+                            sum[d] += c * u[d];
+                        }
+                    }
+                    for d in 0..3 {
+                        assert!(
+                            (sum[d] - direct[d]).abs() < 1e-13,
+                            "t={t} lon={lon} lat={lat}"
+                        );
+                    }
+                }
+            }
+        }
     }
 }

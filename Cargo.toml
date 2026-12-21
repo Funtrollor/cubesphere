@@ -1,6 +1,7 @@
 [workspace]
 resolver = "2"
 members = [
+    "crates/cubesphere",
     "crates/cubesphere-core",
     "crates/cubesphere-equations",
     "crates/cubesphere-solver",

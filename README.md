@@ -17,12 +17,16 @@ It solves the scalar advection equation `∂φ/∂t + ∇·(φu) = 0` on a spher
 - a **split-form volume divergence** with **SBP-SAT** interface coupling. The discrete mass is
   conserved to machine precision (~1e-15) for every mesh, projection and wind field;
 - a selectable **α-flux family** (upwind, central or blended) with a **discrete energy diagnostic**;
+- an optional **mass-conserving limiter** that keeps tracers non-negative or within their initial range;
 - **Carpenter–Kennedy low-storage RK45** time stepping with Neumaier-compensated time accumulation,
   which reaches the f64 round-off floor (L2 ≈ 3e-14);
-- generic **`f64` / `f32`** precision, a **Rayon** multi-core CPU backend, and **VTK / CSV / JSON** output.
+- generic **`f64` / `f32`** precision and a multi-core CPU backend (Rayon, with AVX2 + FMA selected at run
+  time) that sustains up to 1.8 billion f64 node updates per second on a 12-core desktop;
+- binary **VTK** (ParaView), **CSV** and **JSON** output, written while the run progresses.
 
 Verified: exponential p-convergence, `O(h^{p+1})` h-convergence, 4th-order temporal convergence,
-cross-pole advection without polar singularities, and the Nair & Lauritzen (2010) deformational flow.
+cross-pole advection without polar singularities, and the standard transport test suite of
+[Lauritzen et al. (2012)](https://doi.org/10.5194/gmd-5-887-2012), including its divergent wind.
 
 ![Nair & Lauritzen Case 4 deformational flow, K = 8, p = 5](docs/images/deformational.gif)
 
@@ -60,7 +64,7 @@ Common commands:
 
 # One revolution of solid-body rotation tilted 45° (crosses cube corners), with VTK + JSON output
 ./target/release/cubesphere run --k 8 --order 4 --wind solid-body --initial gaussian \
-  --alpha0-deg 45 --periods 1.0 --cfl 0.5 \
+  --alpha0-deg 45 --periods 1.0 \
   --vtk-out out/solid_final.vtu --json-out out/solid_metrics.json
 
 # Nair & Lauritzen Case 4 deformational flow, writing a ParaView time series
@@ -68,12 +72,23 @@ Common commands:
   --periods 1.0 --frames 20 --pvd-dir out/deform_anim
 
 # Convergence studies: h-, p- or dt-refinement, with an optional CSV report
-./target/release/cubesphere converge --mode h --ks 2,4,8,16,24 --order 3 \
+./target/release/cubesphere converge --mode h --ks 2,4,8,16,24 --order 3 --cfl 0.5 \
   --alpha0-deg 45 --wind solid-body --initial gaussian --csv-out out/h_conv.csv
-./target/release/cubesphere converge --mode p --k 1 --orders 8,10,12,14,16,18,20,22 \
+./target/release/cubesphere converge --mode p --k 1 --orders 8,10,12,14,16,18,20,22 --cfl 0.5 \
   --alpha0 0 --wind solid-body --initial gaussian --csv-out out/p_conv.csv
 ./target/release/cubesphere converge --mode t --k 1 --order 28 --alpha0 0 \
   --wind solid-body --initial gaussian --dts 3.2e-4,1.6e-4,8.0e-5,4.0e-5
+
+# Error at maximum deformation (T/2), where no exact solution exists: compare with a finer run
+./target/release/cubesphere converge --mode h --ks 4,8,16 --order 4 --wind deformational \
+  --periods 0.5 --reference 24,7
+
+# Keep a discontinuous tracer within its initial range
+./target/release/cubesphere run --k 15 --order 4 --wind deformational --initial slotted-cylinders \
+  --limiter initial-bounds
+
+# Standard transport test suite (Lauritzen et al. 2012) at 3, 1.5 and 0.75 degrees
+./target/release/cubesphere suite --ks 5,10,20 --order 6
 
 # Numerical flux: upwind (default) | central | a blending weight alpha in [0, 1]
 # --frames also prints the energy history and stores it as energy_history in the JSON report
@@ -90,46 +105,56 @@ Run `./target/release/cubesphere --help` for every option.
 
 ## Using it as a library
 
-The crates compose directly. The workspace ships this runnable example:
+The `cubesphere` crate re-exports the whole workspace; `cubesphere::prelude` has the common types.
+It is not on crates.io yet, so depend on the repository:
 
-```bash
-cargo run --release -p cubesphere-backend-cpu --example solid_body
+```toml
+[dependencies]
+cubesphere = { git = "https://github.com/Funtrollor/cubesphere" }
 ```
+
+The workspace ships this runnable example (`cargo run --release -p cubesphere --example solid_body`):
 
 ```rust
 use std::f64::consts::FRAC_PI_4;
 use std::sync::Arc;
 
-use cubesphere_backend_cpu::CpuBackend;
-use cubesphere_core::{CubedSphereMesh, MeshConfig, ProjectionKind};
-use cubesphere_equations::{GaussianBell, ScalarAdvection, SolidBodyRotation};
-use cubesphere_io::compute_diagnostics;
-use cubesphere_solver::{run_lsrk45_with_dt, NumericalFlux, SimulationConfig};
+use cubesphere::prelude::*;
 
-// 6 * 8 * 8 elements of polynomial order 4 on the unit sphere.
-let mesh = Arc::new(CubedSphereMesh::<f64>::from_config(MeshConfig {
-    radius: 1.0,
-    num_elem_per_face: 8,
-    poly_order: 4,
-    projection: ProjectionKind::Equiangular,
-}));
-let equation = ScalarAdvection::solid_body(
-    SolidBodyRotation::new(FRAC_PI_4, None),
-    Arc::new(GaussianBell::default()),
-);
-let backend = CpuBackend::from_equation(Arc::clone(&mesh), &equation)
-    .with_flux(NumericalFlux::Upwind);
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    // 6 * 8 * 8 elements of polynomial order 4 on the unit sphere.
+    let mesh = Arc::new(CubedSphereMesh::<f64>::from_config(MeshConfig {
+        radius: 1.0,
+        num_elem_per_face: 8,
+        poly_order: 4,
+        projection: ProjectionKind::Equiangular,
+    }));
+    let equation = ScalarAdvection::solid_body(
+        SolidBodyRotation::new(FRAC_PI_4, None),
+        Arc::new(GaussianBell::default()),
+    );
+    let backend =
+        CpuBackend::from_equation(Arc::clone(&mesh), &equation).with_flux(NumericalFlux::Upwind);
 
-// One revolution at CFL 0.5; `None` derives dt from the CFL number.
-let out = run_lsrk45_with_dt(&backend, &equation, &SimulationConfig::default(), None)
-    .expect("CPU backend never fails");
-let exact = equation.evaluate_exact(&mesh, out.t_final);
-let m = compute_diagnostics(&mesh, &out.initial, &out.final_state, exact.as_deref());
-// m.l2_rel ≈ 3.2e-5, m.mass_rel_err ≈ 3e-15
+    // One revolution with the default CFL number.
+    let out = run_lsrk45_simulation(&backend, &equation, &SimulationConfig::default())?;
+    let exact = equation.evaluate_exact(&mesh, out.t_final);
+    let m = compute_diagnostics(&mesh, &out.initial, &out.final_state, exact.as_deref());
+    println!("L2 = {:.2e}, mass error = {:.1e}", m.l2_rel, m.mass_rel_err); // 3.18e-5, ~3e-15
+    Ok(())
+}
 ```
 
-Custom wind fields and initial conditions plug in through the `WindField` and `ScalarField` traits
-in `cubesphere-equations`. API documentation: `cargo doc --workspace --no-deps --open`.
+- **Custom physics:** implement `WindField` or `ScalarField`. A time-dependent wind that is a sum of
+  steady patterns can also implement `SeparableWind`, which spares the CPU backend from evaluating it at
+  every node and stage.
+- **Long time series:** `run_lsrk45_observed` passes each frame to a closure instead of storing them all;
+  `PvdSeries` writes them for ParaView.
+- **Errors:** invalid settings and solutions that blow up to NaN or infinity return a `SimulationError`.
+- **Comparing resolutions:** `CubedSphereMesh::interpolate_to` evaluates a field on another mesh with
+  spectral accuracy.
+
+API documentation: `cargo doc --workspace --no-deps --open`.
 
 > The crates are pre-1.0. The API may change between minor versions; see [CHANGELOG.md](CHANGELOG.md).
 
@@ -140,10 +165,11 @@ in `cubesphere-equations`. API documentation: `cargo doc --workspace --no-deps -
 ```
 cubesphere/
 ├── crates/
+│   ├── cubesphere/               # facade: re-exports the libraries below, prelude, examples/
 │   ├── cubesphere-core/          # FloatScalar (f64/f32), LGL basis, projections, 6·K·K mesh topology
 │   ├── cubesphere-equations/     # ScalarAdvection, wind fields, initial fields
 │   ├── cubesphere-solver/        # ComputeBackend<T> trait, NumericalFlux, CFL, LSRK45
-│   ├── cubesphere-backend-cpu/   # Rayon backend, verification tests, examples/
+│   ├── cubesphere-backend-cpu/   # Rayon + SIMD backend, verification tests
 │   ├── cubesphere-io/            # error norms, mass/energy diagnostics, VTK/CSV/JSON
 │   ├── cubesphere-cli/           # the `cubesphere` command-line tool
 │   └── cubesphere-backend-cuda/  # experimental GPU backend (separate workspace)
@@ -155,9 +181,9 @@ cubesphere/
 The dependency graph is strictly layered:
 
 ```
-cubesphere-cli ─► cubesphere-backend-cpu / cubesphere-io ─► cubesphere-solver ─► cubesphere-equations ─► cubesphere-core
-                                                                   ▲
-cubesphere-backend-cuda (standalone workspace) ────────────────────┘  implements ComputeBackend<T>
+cubesphere, cubesphere-cli ─► cubesphere-backend-cpu / cubesphere-io ─► cubesphere-solver ─► cubesphere-equations ─► cubesphere-core
+                                                                               ▲
+cubesphere-backend-cuda (standalone workspace) ────────────────────────────────┘  implements ComputeBackend<T>
 ```
 
 The CUDA crate is excluded from the root workspace, so `cargo test` never needs a GPU, the CUDA toolkit
@@ -190,14 +216,24 @@ is exactly energy neutral (the tests check that `ML + LᵀM` is diagonal). Every
 
 **Time.** Carpenter–Kennedy 5-stage, 4th-order low-storage RK. The time step is
 `Δt = CFL · π / (2 K p² ν_max)`, where `ν_max = max(|u^α| + |u^β|)`, which is independent of the radius `R`.
+The default CFL number is 1.25. Orders `p ≥ 2` were stable up to at least 2.5 in every wind, projection and flux we
+tried; the worst case (`p = 1`, central flux) up to 1.5. The time error grows like `CFL⁴`, so use a
+smaller value only when aiming at round-off accuracy.
+
+**Limiter.** `--limiter positivity` or `initial-bounds` (`SimulationConfig::limiter`) acts after every
+step on the elements that leave the bounds. It takes the closest nodal values, in the element's
+mass-weighted L2 norm, that respect the bounds and keep the element's mass, following the
+optimization-based limiters of [Guba, Taylor & St-Cyr (2014)](https://doi.org/10.1016/j.jcp.2014.02.029).
+An element whose mean is already out of bounds becomes constant, so violations are not strictly
+impossible; in the test suite they stay below 1e-8. `initial-bounds` clips well-resolved smooth peaks
+slightly, because the nodes miss the true maximum; use `positivity` there.
 
 ---
 
 ## Verification and benchmarks
 
-All numbers below come from `cargo build --release`. The convergence and benchmark tables were run on an
-Intel Xeon Platinum 8481C (2 vCPUs); the flux/energy table was run on a Windows 11 workstation.
-Reproduce the tables with the `converge` commands above and plot them with
+All numbers below come from `cargo build --release`. Errors are reproducible to round-off on any machine.
+The refinement and energy tables use CFL 0.5. Reproduce the tables with the `converge` commands above and plot them with
 [`scripts/plot_convergence.py`](scripts/plot_convergence.py).
 
 ### p-refinement (`K = 1`, `α0 = 0`, gaussian, equiangular, CFL 0.5)
@@ -245,6 +281,24 @@ With `p = 4` the observed L2 order is 4.84 at `K = 16` (theory `O(h⁵)`).
 - **Nair & Lauritzen Case 4** (`p = 5`, twin Gaussian, `T = 5`): L2 = 1.78e-1 → 2.14e-2 → 2.42e-3 for
   `K = 4, 8, 12`, with mass errors below 4e-15.
 
+### Standard transport test suite
+
+`cubesphere suite` runs the experiments of
+[Lauritzen et al. (2012)](https://doi.org/10.5194/gmd-5-887-2012): order of convergence, "minimal"
+resolution, filament preservation, slotted cylinders, mixing of correlated tracers and a divergent wind.
+Results at 1.5° mean node spacing (default CFL, upwind), next to the values that paper prints for the
+third-order finite-volume scheme CSLAM:
+
+| experiment | p = 3, K = 20 | p = 6, K = 10 | CSLAM |
+| --- | --- | --- | --- |
+| Gaussian hills, L2 | 1.4e-2 | 1.3e-3 | figure only |
+| slotted cylinders, L2 / L∞ | 0.30 / 0.83 | 0.24 / 0.75 | 0.24 / 0.79 |
+| slotted cylinders with limiter, L2 / L∞ | 0.31 / 0.83 | 0.28 / 0.78 | 0.26 / 0.80 |
+| divergent wind, cosine bells, L2 / L∞ | 1.4e-2 / 2.5e-2 | 5.8e-3 / 1.4e-2 | 1.90e-2 / 3.22e-2 |
+
+With `p = 6` the cosine bells reach the suite's error threshold of 0.033 at a spacing of 1.79° (1.53° with
+`initial-bounds`). The limiter reduces the overshooting part of the tracer mixing from 9e-4 to below 1e-12.
+
 ### Numerical flux and energy (`K = 4`, `p = 3`, `α0 = π/4`, one revolution)
 
 | initial field | flux | energy change `E(T)/E(0) − 1` | L2 rel. error |
@@ -258,19 +312,27 @@ With `p = 4` the observed L2 order is 4.84 at `K = 16` (theory `O(h⁵)`).
 Upwind trades energy dissipation for smaller errors. Central barely dissipates but has larger dispersion
 error, which is most visible on the only-C¹ cosine bell.
 
-### CPU throughput (`cubesphere bench`, 200 steps = 1000 RK stages, 2 vCPUs)
+### CPU throughput (`cubesphere bench --steps 1000`, AMD Ryzen 9 9900X, 12 cores / 24 threads)
 
-| mesh | DOFs | precision | ms / step | MDOF-stages/s |
-| --- | --- | --- | --- | --- |
-| K = 8, p = 4 | 9,600 | f64 | 1.17 | 41.0 |
-| K = 16, p = 4 | 38,400 | f64 | 3.07 | 62.5 |
-| K = 16, p = 4 | 38,400 | f32 | 3.04 | 63.1 |
+Throughput in million node updates per second (MDOF-stages/s); one LSRK45 step has five stages.
+
+| mesh | DOFs | solid body, f64 | solid body, f32 | deformational, f64 | f64, one thread |
+| --- | --- | --- | --- | --- | --- |
+| K = 8, p = 4 | 9,600 | 452 | 479 | 425 | 175 |
+| K = 16, p = 4 | 38,400 | 805 | 854 | 666 | 187 |
+| K = 16, p = 8 | 124,416 | 1384 | 1675 | 1178 | 287 |
+| K = 32, p = 7 | 393,216 | 1864 | 2324 | 1396 | 288 |
+
+Values are medians of five runs; single runs vary by about 10%. Meshes too small to give every thread a task (about 5,000 nodes at
+`p = 4` with 24 threads) run on one thread, because waking the pool would cost more than it saves.
 
 ---
 
 ## Visualization
 
-- `run --pvd-dir <dir> --frames <N>` writes a ParaView time series (`frame.pvd` plus `.vtu` files).
+- `run --pvd-dir <dir> --frames <N>` writes a ParaView time series (`frame.pvd` plus `.vtu` files) of the
+  initial state and `N` evenly spaced frames. Files are raw binary VTU, and the series is readable while
+  the run is still going.
   Each `(p+1)²` element is split into `p²` `VTK_QUAD` cells.
 - `run --vtk-out <file.vtu>` writes the point fields `phi`, `initial`, `exact` (when available), `error`
   and `sqrt_g`.
@@ -301,7 +363,9 @@ python scripts/pvd_to_gif.py out/deform_anim/frame.pvd -o docs/images/deformatio
 degree of freedom, and the whole LSRK45 loop stays in device memory.
 
 On an RTX 5070 Ti (sm_120, CUDA 12.9, `cargo-oxide 0.4.0`), the `gpu_parity` checker matches the CPU
-backend to about 1e-15 in f64 for the upwind, central and blended fluxes, and to about 3e-6 in f32.
+backend to about 1e-14 in f64 for the upwind, central and blended fluxes and for the limiter (1e-13 after
+7,000 limited steps at `K = 32`), and to about 3e-6 in f32. At `K = 32, p = 4` it ran about 2.5 times (f64) and
+6 times (f32) as fast as the CPU backend on a Ryzen 9 9900X.
 
 It is a **separate workspace** that needs an NVIDIA GPU, the CUDA toolkit, `libclang` and a pinned
 toolchain, and it depends on git-only crates, so it is not published to crates.io. Setup guides:

@@ -6,10 +6,10 @@ use cubesphere_backend_cpu::CpuBackend;
 use cubesphere_backend_cuda::{CudaBackend, CudaScalar};
 use cubesphere_core::{CubedSphereMesh, MeshConfig, ProjectionKind};
 use cubesphere_equations::{
-    GaussianBell, NairLauritzenFlow, ScalarAdvection, SolidBodyRotation, TwinGaussianBells,
+    GaussianBell, NairLauritzenFlow, ScalarAdvection, SlottedCylinders, SolidBodyRotation, TwinGaussianBells,
 };
 use cubesphere_io::compute_diagnostics;
-use cubesphere_solver::{ComputeBackend, NumericalFlux, SimulationConfig, run_lsrk45_simulation};
+use cubesphere_solver::{ComputeBackend, Limiter, NumericalFlux, SimulationConfig, run_lsrk45_simulation};
 
 fn verify_full_simulation_parity<T: CudaScalar>(
     label: &str,
@@ -141,8 +141,7 @@ fn main() {
         &SimulationConfig {
             cfl: 0.5,
             periods: 1.0,
-            t_final: None,
-            save_frames: 0,
+            ..SimulationConfig::default()
         },
         NumericalFlux::Upwind,
         1e-13,
@@ -165,8 +164,7 @@ fn main() {
         &SimulationConfig {
             cfl: 0.5,
             periods: 1.0,
-            t_final: None,
-            save_frames: 0,
+            ..SimulationConfig::default()
         },
         NumericalFlux::Upwind,
         1e-12,
@@ -185,8 +183,7 @@ fn main() {
         &SimulationConfig {
             cfl: 0.5,
             periods: 1.0,
-            t_final: None,
-            save_frames: 0,
+            ..SimulationConfig::default()
         },
         NumericalFlux::Central,
         1e-13,
@@ -205,8 +202,7 @@ fn main() {
         &SimulationConfig {
             cfl: 0.5,
             periods: 1.0,
-            t_final: None,
-            save_frames: 0,
+            ..SimulationConfig::default()
         },
         NumericalFlux::Blended(0.5),
         1e-12,
@@ -225,12 +221,63 @@ fn main() {
         &SimulationConfig {
             cfl: 0.5,
             periods: 0.5,
-            t_final: None,
-            save_frames: 0,
+            ..SimulationConfig::default()
         },
         NumericalFlux::Upwind,
         2e-5,
         1e-5,
+    );
+
+    let slotted_eq = ScalarAdvection::new(
+        Arc::new(NairLauritzenFlow::default()),
+        Arc::new(SlottedCylinders),
+    );
+    let limited = |limiter| SimulationConfig { limiter, ..SimulationConfig::default() };
+    let slotted_mesh = MeshConfig { num_elem_per_face: 8, poly_order: 4, ..MeshConfig::default() };
+    verify_full_simulation_parity::<f64>(
+        "Slotted f64 initial-bounds",
+        slotted_mesh,
+        &slotted_eq,
+        &limited(Limiter::InitialBounds),
+        NumericalFlux::Upwind,
+        1e-11,
+        1e-12,
+    );
+    verify_full_simulation_parity::<f64>(
+        "Slotted f64 positivity",
+        slotted_mesh,
+        &slotted_eq,
+        &limited(Limiter::Positivity),
+        NumericalFlux::Upwind,
+        1e-11,
+        1e-12,
+    );
+    verify_full_simulation_parity::<f32>(
+        "Slotted f32 initial-bounds",
+        slotted_mesh,
+        &slotted_eq,
+        &limited(Limiter::InitialBounds),
+        NumericalFlux::Upwind,
+        1e-3,
+        1e-5,
+    );
+    verify_full_simulation_parity::<f64>(
+        "Slotted f64 K=32 no limiter",
+        MeshConfig { num_elem_per_face: 32, ..slotted_mesh },
+        &slotted_eq,
+        &limited(Limiter::None),
+        NumericalFlux::Upwind,
+        1e-11,
+        1e-12,
+    );
+    verify_full_simulation_parity::<f64>(
+        "Slotted f64 K=32 initial-bounds",
+        MeshConfig { num_elem_per_face: 32, ..slotted_mesh },
+        &slotted_eq,
+        &limited(Limiter::InitialBounds),
+        NumericalFlux::Upwind,
+        1e-9,
+        1e-12,
     );
 
     println!("\n=== High-Resolution Throughput Comparison (RTX GPU vs CPU Rayon) ===");

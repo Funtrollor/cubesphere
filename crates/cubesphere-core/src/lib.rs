@@ -22,5 +22,5 @@ pub use geometry::{
     EquiangularProjection, EquidistantProjection, PanelConnection, PointMetric, Projection,
     PANEL_CONNECTIVITY,
 };
-pub use mesh::{CubedSphereMesh, EdgeNeighbor, MeshConfig, ProjectionKind};
+pub use mesh::{CubedSphereMesh, EdgeNeighbor, InvalidMeshConfig, MeshConfig, ProjectionKind};
 pub use scalar::FloatScalar;

@@ -530,6 +530,193 @@ mod kernels {
             *u_slot += rk_b * du[tid];
         }
     }
+
+    /// Correction of one element for the limiter, mirroring `cubesphere_solver::limit_element`:
+    /// returns `(shift, mean)`. A NaN `mean` means "clamp `value + shift` to the bounds", any other
+    /// one replaces all nodal values. `value(k)` reads node `k` of the element.
+    #[inline(always)]
+    fn limiter_correction(
+        value: impl Fn(usize) -> f64,
+        node_weights: &[f64],
+        base: usize,
+        n_elem: usize,
+        lo: f64,
+        hi: f64,
+    ) -> (f64, f64) {
+        let mut min = value(0);
+        let mut max = min;
+        for k in 1..n_elem {
+            let v = value(k);
+            if v < min {
+                min = v;
+            }
+            if v > max {
+                max = v;
+            }
+        }
+        if min >= lo && max <= hi {
+            return (0.0, f64::NAN);
+        }
+
+        let mut mass = 0.0_f64;
+        let mut area = 0.0_f64;
+        for k in 0..n_elem {
+            mass += node_weights[base + k] * value(k);
+            area += node_weights[base + k];
+        }
+        let mean = mass / area;
+        if !(lo < mean && mean < hi) {
+            return (0.0, mean);
+        }
+
+        let abs_min = if min < 0.0 { -min } else { min };
+        let abs_max = if max < 0.0 { -max } else { max };
+        let magnitude = if abs_min > abs_max { abs_min } else { abs_max };
+        let tolerance = 4.0 * f64::EPSILON * area * magnitude;
+        let mut below = lo - max;
+        let mut above = hi - min;
+        let mut shift = 0.0_f64;
+        for _ in 0..100 {
+            let mut defect = mass;
+            let mut free = 0.0_f64;
+            for k in 0..n_elem {
+                let w = node_weights[base + k];
+                let shifted = value(k) + shift;
+                if shifted <= lo {
+                    defect -= w * lo;
+                } else if shifted >= hi {
+                    defect -= w * hi;
+                } else {
+                    defect -= w * shifted;
+                    free += w;
+                }
+            }
+            if defect <= tolerance && -defect <= tolerance {
+                break;
+            }
+            if defect > 0.0 {
+                below = shift;
+            } else {
+                above = shift;
+            }
+            let newton = shift + defect / free;
+            let next = if below < newton && newton < above {
+                newton
+            } else {
+                0.5 * (below + above)
+            };
+            if next == shift {
+                break;
+            }
+            shift = next;
+        }
+        (shift, f64::NAN)
+    }
+
+    #[inline(always)]
+    fn apply_correction(value: f64, shift: f64, mean: f64, lo: f64, hi: f64) -> f64 {
+        if mean == mean {
+            return mean;
+        }
+        let shifted = value + shift;
+        if shifted < lo {
+            lo
+        } else if shifted > hi {
+            hi
+        } else {
+            shifted
+        }
+    }
+
+    /// First limiter pass, one thread per element: computes every element's correction (`f64` state).
+    #[kernel]
+    #[launch_bounds(256)]
+    #[launch_contract(domain = 1, block = (256, 1, 1))]
+    pub fn limiter_corrections_f64(
+        state: &[f64],
+        node_weights: &[f64],
+        mut shift: DisjointSlice<f64>,
+        mut mean: DisjointSlice<f64>,
+        n_elem: u32,
+        lo: f64,
+        hi: f64,
+    ) {
+        let elem = thread::index_1d().get();
+        let n_elem = n_elem as usize;
+        if let Some(shift_slot) = shift.get_mut(thread::index_1d()) {
+            if let Some(mean_slot) = mean.get_mut(thread::index_1d()) {
+                let base = elem * n_elem;
+                let correction =
+                    limiter_correction(|k| state[base + k], node_weights, base, n_elem, lo, hi);
+                *shift_slot = correction.0;
+                *mean_slot = correction.1;
+            }
+        }
+    }
+
+    /// Second limiter pass, one thread per node: applies the corrections (`f64` state).
+    #[kernel]
+    #[launch_bounds(256)]
+    #[launch_contract(domain = 1, block = (256, 1, 1))]
+    pub fn limiter_apply_f64(
+        mut state: DisjointSlice<f64>,
+        shift: &[f64],
+        mean: &[f64],
+        n_elem: u32,
+        lo: f64,
+        hi: f64,
+    ) {
+        let idx = thread::index_1d();
+        let elem = idx.get() / n_elem as usize;
+        if let Some(slot) = state.get_mut(idx) {
+            *slot = apply_correction(*slot, shift[elem], mean[elem], lo, hi);
+        }
+    }
+
+    /// First limiter pass, one thread per element: computes every element's correction (`f32` state).
+    #[kernel]
+    #[launch_bounds(256)]
+    #[launch_contract(domain = 1, block = (256, 1, 1))]
+    pub fn limiter_corrections_f32(
+        state: &[f32],
+        node_weights: &[f64],
+        mut shift: DisjointSlice<f64>,
+        mut mean: DisjointSlice<f64>,
+        n_elem: u32,
+        lo: f64,
+        hi: f64,
+    ) {
+        let elem = thread::index_1d().get();
+        let n_elem = n_elem as usize;
+        if let Some(shift_slot) = shift.get_mut(thread::index_1d()) {
+            if let Some(mean_slot) = mean.get_mut(thread::index_1d()) {
+                let base = elem * n_elem;
+                let correction =
+                    limiter_correction(|k| state[base + k] as f64, node_weights, base, n_elem, lo, hi);
+                *shift_slot = correction.0;
+                *mean_slot = correction.1;
+            }
+        }
+    }
+
+    /// Second limiter pass, one thread per node: applies the corrections (`f32` state).
+    #[kernel]
+    #[launch_bounds(256)]
+    #[launch_contract(domain = 1, block = (256, 1, 1))]
+    pub fn limiter_apply_f32(
+        mut state: DisjointSlice<f32>,
+        shift: &[f64],
+        mean: &[f64],
+        n_elem: u32,
+        lo: f64,
+        hi: f64,
+    ) {
+        let idx = thread::index_1d();
+        let elem = idx.get() / n_elem as usize;
+        if let Some(slot) = state.get_mut(idx) {
+            *slot = apply_correction(*slot as f64, shift[elem], mean[elem], lo, hi) as f32;
+        }
+    }
 }
 
 type RhsDispatchFn<T> = Box<
@@ -575,21 +762,47 @@ type LsrkDispatchFn<T> = Box<
         + Sync,
 >;
 
+/// `(stream, state, node_weights, shift, mean, nodes per element, lo, hi)`
+type LimiterDispatchFn<T> = Box<
+    dyn Fn(
+            &CudaStream,
+            &mut DeviceBuffer<T>,
+            &DeviceBuffer<f64>,
+            &mut DeviceBuffer<f64>,
+            &mut DeviceBuffer<f64>,
+            u32,
+            f64,
+            f64,
+        ) -> Result<(), CudaError>
+        + Send
+        + Sync,
+>;
+
+/// Prepared launches of every kernel for one scalar type.
+pub struct KernelSet<T> {
+    rhs: RhsDispatchFn<T>,
+    wind_comp: WindCompDispatchFn<T>,
+    lsrk: LsrkDispatchFn<T>,
+    limiter: LimiterDispatchFn<T>,
+}
+
 /// Sealed scalar specialization trait dispatching generic [`CudaBackend<T>`]
 /// operations onto concrete non-generic `#[kernel]` entry points (`f64` / `f32`).
 pub trait CudaScalar: FloatScalar + DeviceCopy {
     fn prepare_kernels(
         module: &kernels::LoadedModule,
-        grid_blocks: u32,
-    ) -> Result<(RhsDispatchFn<Self>, WindCompDispatchFn<Self>, LsrkDispatchFn<Self>), CudaError>;
+        node_blocks: u32,
+        elem_blocks: u32,
+    ) -> Result<KernelSet<Self>, CudaError>;
 }
 
 impl CudaScalar for f64 {
     fn prepare_kernels(
         module: &kernels::LoadedModule,
-        grid_blocks: u32,
-    ) -> Result<(RhsDispatchFn<Self>, WindCompDispatchFn<Self>, LsrkDispatchFn<Self>), CudaError> {
-        let cfg = LaunchConfig1D::new(grid_blocks, BLOCK_THREADS, 0);
+        node_blocks: u32,
+        elem_blocks: u32,
+    ) -> Result<KernelSet<Self>, CudaError> {
+        let cfg = LaunchConfig1D::new(node_blocks, BLOCK_THREADS, 0);
 
         let mod_rhs = module.clone();
         let prep_rhs = mod_rhs.prepare_split_form_and_sat_f64(cfg)?;
@@ -626,16 +839,36 @@ impl CudaScalar for f64 {
                 .map_err(CudaError::from)
         });
 
-        Ok((rhs_fn, wind_fn, lsrk_fn))
+        let mod_limiter = module.clone();
+        let elem_cfg = LaunchConfig1D::new(elem_blocks, BLOCK_THREADS, 0);
+        let prep_corrections = mod_limiter.prepare_limiter_corrections_f64(elem_cfg)?;
+        let prep_apply = mod_limiter.prepare_limiter_apply_f64(cfg)?;
+        let limiter_fn: LimiterDispatchFn<f64> =
+            Box::new(move |stream, state, weights, shift, mean, n_elem, lo, hi| {
+                mod_limiter.limiter_corrections_f64(
+                    stream, &prep_corrections, state, weights, shift, mean, n_elem, lo, hi,
+                )?;
+                mod_limiter
+                    .limiter_apply_f64(stream, &prep_apply, state, shift, mean, n_elem, lo, hi)
+                    .map_err(CudaError::from)
+            });
+
+        Ok(KernelSet {
+            rhs: rhs_fn,
+            wind_comp: wind_fn,
+            lsrk: lsrk_fn,
+            limiter: limiter_fn,
+        })
     }
 }
 
 impl CudaScalar for f32 {
     fn prepare_kernels(
         module: &kernels::LoadedModule,
-        grid_blocks: u32,
-    ) -> Result<(RhsDispatchFn<Self>, WindCompDispatchFn<Self>, LsrkDispatchFn<Self>), CudaError> {
-        let cfg = LaunchConfig1D::new(grid_blocks, BLOCK_THREADS, 0);
+        node_blocks: u32,
+        elem_blocks: u32,
+    ) -> Result<KernelSet<Self>, CudaError> {
+        let cfg = LaunchConfig1D::new(node_blocks, BLOCK_THREADS, 0);
 
         let mod_rhs = module.clone();
         let prep_rhs = mod_rhs.prepare_split_form_and_sat_f32(cfg)?;
@@ -672,8 +905,34 @@ impl CudaScalar for f32 {
                 .map_err(CudaError::from)
         });
 
-        Ok((rhs_fn, wind_fn, lsrk_fn))
+        let mod_limiter = module.clone();
+        let elem_cfg = LaunchConfig1D::new(elem_blocks, BLOCK_THREADS, 0);
+        let prep_corrections = mod_limiter.prepare_limiter_corrections_f32(elem_cfg)?;
+        let prep_apply = mod_limiter.prepare_limiter_apply_f32(cfg)?;
+        let limiter_fn: LimiterDispatchFn<f32> =
+            Box::new(move |stream, state, weights, shift, mean, n_elem, lo, hi| {
+                mod_limiter.limiter_corrections_f32(
+                    stream, &prep_corrections, state, weights, shift, mean, n_elem, lo, hi,
+                )?;
+                mod_limiter
+                    .limiter_apply_f32(stream, &prep_apply, state, shift, mean, n_elem, lo, hi)
+                    .map_err(CudaError::from)
+            });
+
+        Ok(KernelSet {
+            rhs: rhs_fn,
+            wind_comp: wind_fn,
+            lsrk: lsrk_fn,
+            limiter: limiter_fn,
+        })
     }
+}
+
+/// Device data of the limiter: quadrature weights per node, and one correction per element.
+struct LimiterBuffers {
+    node_weights: DeviceBuffer<f64>,
+    shift: DeviceBuffer<f64>,
+    mean: DeviceBuffer<f64>,
 }
 
 struct DynamicWindBuffers<T> {
@@ -722,9 +981,8 @@ pub struct CudaBackend<T: CudaScalar> {
     diff_mat_dev: DeviceBuffer<T>,
     neighbors_dev: DeviceBuffer<u64>,
     wind_state: DeviceWindState<T>,
-    rhs_dispatch: RhsDispatchFn<T>,
-    wind_comp_dispatch: WindCompDispatchFn<T>,
-    lsrk_dispatch: LsrkDispatchFn<T>,
+    kernels: KernelSet<T>,
+    limiter_buffers: Mutex<LimiterBuffers>,
     inv_w0: T,
     inv_wn: T,
     flux: NumericalFlux,
@@ -749,9 +1007,9 @@ impl<T: CudaScalar> CudaBackend<T> {
 
         // SAFETY: this package owns the embedded artifact bundle compiled for `mod kernels`.
         let module = unsafe { kernels::load(&context)? };
-        let grid_blocks = (mesh.total_nodes as u32).div_ceil(BLOCK_THREADS);
-        let (rhs_dispatch, wind_comp_dispatch, lsrk_dispatch) =
-            T::prepare_kernels(&module, grid_blocks)?;
+        let node_blocks = (mesh.total_nodes as u32).div_ceil(BLOCK_THREADS);
+        let elem_blocks = (mesh.n_elems as u32).div_ceil(BLOCK_THREADS);
+        let kernels = T::prepare_kernels(&module, node_blocks, elem_blocks)?;
 
         let sqrt_g_dev = DeviceBuffer::from_host(&stream, &mesh.sqrt_g)?;
         let diff_mat_dev = DeviceBuffer::from_host(&stream, &mesh.reference.diff_matrix)?;
@@ -759,8 +1017,18 @@ impl<T: CudaScalar> CudaBackend<T> {
             mesh.neighbors.iter().copied().map(pack_neighbor).collect();
         let neighbors_dev = DeviceBuffer::from_host(&stream, &packed_neighbors)?;
 
-        let wind_state = Self::build_wind_state(&stream, &mesh, &wind)?;
         let n = mesh.n_nodes_1d;
+        let w = &mesh.weights_1d_f64;
+        let node_weights: Vec<f64> = (mesh.sqrt_g_f64.iter().enumerate())
+            .map(|(k, g)| w[k / n % n] * w[k % n] * g)
+            .collect();
+        let limiter_buffers = LimiterBuffers {
+            node_weights: DeviceBuffer::from_host(&stream, &node_weights)?,
+            shift: DeviceBuffer::zeroed(&stream, mesh.n_elems)?,
+            mean: DeviceBuffer::zeroed(&stream, mesh.n_elems)?,
+        };
+
+        let wind_state = Self::build_wind_state(&stream, &mesh, &wind)?;
         let inv_w0 = T::ONE / mesh.weights_1d[0];
         let inv_wn = T::ONE / mesh.weights_1d[n - 1];
 
@@ -774,9 +1042,8 @@ impl<T: CudaScalar> CudaBackend<T> {
             diff_mat_dev,
             neighbors_dev,
             wind_state,
-            rhs_dispatch,
-            wind_comp_dispatch,
-            lsrk_dispatch,
+            kernels,
+            limiter_buffers: Mutex::new(limiter_buffers),
             inv_w0,
             inv_wn,
             flux: NumericalFlux::default(),
@@ -959,6 +1226,22 @@ impl<T: CudaScalar> ComputeBackend<T> for CudaBackend<T> {
         buf.to_host_vec(&self.stream).map_err(CudaError::from)
     }
 
+    fn limit(&self, u: &mut Self::Buffer, (lo, hi): (f64, f64)) -> Result<(), Self::Error> {
+        if u.len() != self.mesh.total_nodes {
+            return Err(CudaError::InvalidConfiguration(format!(
+                "limiter buffer length {} does not match mesh total_nodes={}",
+                u.len(),
+                self.mesh.total_nodes
+            )));
+        }
+        let mut guard = self.limiter_buffers.lock().map_err(|_| {
+            CudaError::InvalidConfiguration("limiter mutex poisoned".to_string())
+        })?;
+        let LimiterBuffers { node_weights, shift, mean } = &mut *guard;
+        let n_elem = self.mesh.n_nodes_elem as u32;
+        (self.kernels.limiter)(&self.stream, u, node_weights, shift, mean, n_elem, lo, hi)
+    }
+
     fn compute_advection_rhs(
         &self,
         state: &Self::Buffer,
@@ -977,7 +1260,7 @@ impl<T: CudaScalar> ComputeBackend<T> for CudaBackend<T> {
 
         let n_1d = self.mesh.n_nodes_1d as u32;
         match &self.wind_state {
-            DeviceWindState::Steady { u_a, u_b } => (self.rhs_dispatch)(
+            DeviceWindState::Steady { u_a, u_b } => (self.kernels.rhs)(
                 &self.stream,
                 state,
                 u_a,
@@ -1020,7 +1303,7 @@ impl<T: CudaScalar> ComputeBackend<T> for CudaBackend<T> {
                     let kt_t = T::from_f64(kt);
 
                     let db = &mut *guard;
-                    (self.wind_comp_dispatch)(
+                    (self.kernels.wind_comp)(
                         &self.stream,
                         sin_2lon,
                         cos_2lon,
@@ -1032,7 +1315,7 @@ impl<T: CudaScalar> ComputeBackend<T> for CudaBackend<T> {
                         s2wt_t,
                         kt_t,
                     )?;
-                    (self.wind_comp_dispatch)(
+                    (self.kernels.wind_comp)(
                         &self.stream,
                         sin_2lon,
                         cos_2lon,
@@ -1047,7 +1330,7 @@ impl<T: CudaScalar> ComputeBackend<T> for CudaBackend<T> {
                     db.last_t = Some(t);
                 }
 
-                (self.rhs_dispatch)(
+                (self.kernels.rhs)(
                     &self.stream,
                     state,
                     &guard.u_a,
@@ -1094,7 +1377,7 @@ impl<T: CudaScalar> ComputeBackend<T> for CudaBackend<T> {
                     db.last_t = Some(t);
                 }
 
-                (self.rhs_dispatch)(
+                (self.kernels.rhs)(
                     &self.stream,
                     state,
                     &guard.u_a,
@@ -1132,7 +1415,7 @@ impl<T: CudaScalar> ComputeBackend<T> for CudaBackend<T> {
                 total
             )));
         }
-        (self.lsrk_dispatch)(&self.stream, u, du, rhs, rk_a, rk_b, dt)
+        (self.kernels.lsrk)(&self.stream, u, du, rhs, rk_a, rk_b, dt)
     }
 }
 
