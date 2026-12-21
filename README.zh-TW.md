@@ -218,6 +218,7 @@ cargo run --release -p cubesphere --example solid_body
 | [`plot_convergence.py`](scripts/plot_convergence.py) | `cubesphere converge --csv-out` 的 CSV（可多個疊圖） | 自動判斷 h / p / t 加密模式；h 模式附 $O(h^{p+1})$、t 模式附 $O(\Delta t^4)$ 參考線 |
 | [`plot_grids.py`](scripts/plot_grids.py) | `--k`、`--order` | 兩種投影的 3D 元素網格與 LGL 節點線（與求解器相同的六面映射） |
 | [`pvd_to_gif.py`](scripts/pvd_to_gif.py) | `cubesphere run --pvd-dir` 的 `frame.pvd` | 經緯度展開的動畫 GIF，所有影格共用色階 |
+| [`check_vtu.py`](scripts/check_vtu.py) | `.vtu` 檔 | 用官方 VTK 函式庫檢查檔案（需要 `pip install vtk`） |
 
 ```bash
 pip install numpy matplotlib pillow
